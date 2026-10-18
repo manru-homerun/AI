@@ -113,7 +113,13 @@ def read_env_key(env_path: Path, key_name: str = "DATA_OPENAPI_KEY") -> str | No
     if not env_path.exists():
         return None
 
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    raw = env_path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Windows editors often save .env with Korean comments as CP949.
+        text = raw.decode("cp949")
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

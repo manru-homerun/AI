@@ -25,8 +25,12 @@ dev = [
     "pytest==8.3.5",
     "seaborn==0.13.2",
     "torch==2.5.1",
+    "mlflow==3.1.4",
+    "boto3==1.42.97",
 ]
 
 [tool.uv]
 package = false
+# greenlet (via SQLAlchemy, MLflow's SQLite store) 3.2.5 ships no cp39 Windows wheel.
+constraint-dependencies = ["greenlet<3.2"]
 

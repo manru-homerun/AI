@@ -844,12 +844,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rollout-max-rows", type=int, default=None)
     parser.add_argument("--smoke", action="store_true", help="One config, one epoch, no ablation, 8 rollout rows")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--mlflow", action="store_true", help="Log the run to MLflow and register a model version (settings from .env)")
+    parser.add_argument("--no-register", dest="register", action="store_false", help="With --mlflow, log the run without registering a version")
+    parser.add_argument("--env-path", type=Path, default=ROOT / ".env")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
     started = time.perf_counter()
+    started_at = time.time()
     artifact_dir = (args.artifact_root / args.model_version).resolve()
     if artifact_dir.exists() and any(artifact_dir.iterdir()):
         if not args.overwrite:
@@ -988,8 +992,41 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "torch_onnx_max_abs_diff": onnx_export["torch_onnx_max_abs_diff"],
         "elapsed_seconds": round(metrics["elapsed_seconds"], 1),
     }
+    if args.mlflow:
+        summary["mlflow"] = log_to_mlflow(args, metrics, artifact_dir, started_at)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return metrics
+
+
+def log_to_mlflow(args: argparse.Namespace, metrics: dict[str, Any], artifact_dir: Path, started_at: float) -> dict[str, Any]:
+    from src.training import mlflow_tracking as tracking
+
+    tracking.load_env(args.env_path)
+    settings = tracking.MlflowSettings.from_env()
+    run_metrics = tracking.summary_metrics(metrics)
+    tags = {
+        "model_version": args.model_version,
+        "split_strategy": args.split_strategy,
+        "dataset_sha256": tracking.dataset_fingerprint(metrics),
+        "data.travels_by_source": json.dumps(metrics["coverage"]["source_counts"], sort_keys=True),
+        **tracking.git_tags(),
+    }
+    with tracking.tracking_session(settings) as client:
+        run_id = tracking.log_training_run(
+            client,
+            settings,
+            artifact_dir=artifact_dir,
+            params=tracking.training_params(args, metrics),
+            metrics=run_metrics,
+            history=metrics["experiments"],
+            tags=tags,
+            run_name=args.model_version,
+            started_at=started_at,
+            finished_at=time.time(),
+        )
+        # Smoke runs are logged for inspection but never become registry versions.
+        version = tracking.register_run(client, run_id, run_metrics, tags).version if args.register and not args.smoke else None
+    return {"run_id": run_id, "registered_model": tracking.REGISTERED_MODEL_NAME, "version": version, "tracking_uri": settings.tracking_uri}
 
 
 if __name__ == "__main__":

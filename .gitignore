@@ -6,3 +6,4 @@ data/processed/*
 data/raw/*
 *.pyc
 Agents.md
+mlruns/

@@ -46,6 +46,20 @@ uv run python -m src.training.shared_next_poi_gru --data-dir data\processed\merg
 - AI Hub `theme` codes and service `travelPersona` are stored together as `travel_persona` (1-7). The mapping lives in `src\preprocess\personas.py`.
 - `manifest.json` records `dataset_sha256` (a hash of the four training files), travel counts per source, and rejection counts per field. Training copies the hash and counts into `metrics.json`.
 
+Track runs in MLflow and manage the `shared-next-poi-gru` Model Registry. No MLflow server is needed. The tracking store is one SQLite file that is pulled from and pushed back to `s3://<S3_BUCKET_NAME>/<S3_MLFLOW_PREFIX>mlflow.db`. Artifacts go to `MLFLOW_ARTIFACT_LOCATION`. Settings come from `.env` (`MLFLOW_TRACKING_URI`, `MLFLOW_ARTIFACT_LOCATION`, `MLFLOW_EXPERIMENT_NAME`, `S3_BUCKET_NAME`, `S3_MLFLOW_PREFIX`, and the AWS keys).
+
+```bash
+uv run python -m src.training.shared_next_poi_gru --model-version <name> --mlflow
+uv run python -m src.training.model_registry list
+uv run python -m src.training.model_registry promote --version <n>
+uv run python -m src.training.model_registry download --dst <dir>
+```
+
+- `--mlflow` logs params, summary metrics (valid/test, popularity baseline, by source, rollout), per-epoch curves, `dataset_sha256`, the git commit, and the whole artifact folder (under `serving/`). It then registers the run as a new version. `--smoke` runs are logged but never registered, and `--no-register` skips registration.
+- The `champion` alias marks the version that should be served. Only `promote` moves it, and the command prints the previous champion so you can roll back. To import an artifact folder that was trained without `--mlflow`, such as the notebook's v1, use `register-dir --artifact-dir <dir> [--promote]`.
+- Only one writer at a time: if `mlflow.db` changed in S3 during a session, the upload is refused, and the local copy is kept as `mlruns/mlflow.conflict-*.db`.
+- The IAM user needs `s3:ListBucket` on the bucket, plus `s3:GetObject` and `s3:PutObject` on the `mlflow/*` objects.
+
 Re-export an existing checkpoint to ONNX:
 
 ```bash
