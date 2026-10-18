@@ -46,9 +46,21 @@ from src.inference.shared_next_poi import (
     normalize_content_id,
     normalize_context,
     normalize_preferred_area_list,
+    normalize_service_persona,
 )
 from src.model.gru_content import GRUContentConfig, GRUContentRecommender
-from src.preprocess.config import AIHUB_SOURCE, FINAL_DATA_DIR, ROOT, SERVICE_SOURCE, SOURCE_LABELS_FILENAME
+from src.preprocess.config import (
+    AIHUB_SOURCE,
+    FINAL_DATA_DIR,
+    FINAL_SEQUENCE_FILENAME,
+    FINAL_TRAVEL_FILENAME,
+    FINAL_TRAVELER_FILENAME,
+    MANIFEST_FILENAME,
+    ROOT,
+    SERVICE_SOURCE,
+    SOURCE_LABELS_FILENAME,
+)
+from src.preprocess.personas import RAW_THEME_TO_PERSONA, SERVICE_AREA_NAME_TO_CODE, map_raw_theme_to_persona
 
 
 SEED = 42
@@ -64,43 +76,9 @@ SELECTION_METRIC = "valid.overall.masked_mrr@4"
 SPLIT_STRATEGIES = ("official", "random")
 SPLIT_NAMES = ("train", "valid", "test")
 
-TRAVELER_FILENAME = "final_traveler_features.csv"
-TRAVEL_FILENAME = "final_travel_features.csv"
-SEQUENCE_FILENAME = "final_travel_sequence.csv"
-
-AREA_CODE_TO_NAME = {
-    "11000": "서울",
-    "41110": "수원",
-    "28000": "인천",
-    "30000": "대전",
-    "27000": "대구",
-    "12000": "광주",
-    "26000": "부산",
-    "48120": "창원",
-}
-AREA_NAME_TO_CODE = {name: code for code, name in AREA_CODE_TO_NAME.items()}
-# AI Hub TRAVEL_MISSION codes -> service travelPersona (1-7). Codes 7 and 28 have no persona.
-RAW_THEME_TO_PERSONA = {
-    "22": 1,
-    "1": 2,
-    "4": 2,
-    "3": 3,
-    "6": 3,
-    "2": 4,
-    "9": 4,
-    "11": 4,
-    "25": 4,
-    "5": 5,
-    "8": 5,
-    "27": 5,
-    "24": 5,
-    "21": 6,
-    "10": 6,
-    "23": 6,
-    "26": 7,
-    "12": 7,
-    "13": 7,
-}
+TRAVELER_FILENAME = FINAL_TRAVELER_FILENAME
+TRAVEL_FILENAME = FINAL_TRAVEL_FILENAME
+SEQUENCE_FILENAME = FINAL_SEQUENCE_FILENAME
 SCALAR_CONTEXT_COLUMNS = [
     "companion_count_bucket",
     "travel_persona",
@@ -126,11 +104,14 @@ def seed_everything(seed: int) -> None:
     torch.backends.cudnn.benchmark = False
 
 
-def map_raw_theme_to_persona(value: Any) -> str:
-    text = normalize_content_id(value)
-    if text in RAW_THEME_TO_PERSONA:
-        return str(RAW_THEME_TO_PERSONA[text])
-    return MISSING_CONTEXT_TOKEN
+def persona_from_theme(value: Any) -> str:
+    persona = map_raw_theme_to_persona(value)
+    return MISSING_CONTEXT_TOKEN if persona is None else str(persona)
+
+
+def source_label(source: Any, source_split: Any) -> str:
+    """"aihub/TL", "aihub/VL", "service" (service travels have no release split)."""
+    return str(source) if pd.isna(source_split) else f"{source}/{source_split}"
 
 
 def mode_or_first(values: pd.Series) -> str:
@@ -161,12 +142,16 @@ def load_source_labels(path: Path | None, travel_ids: pd.Series, required: bool)
                 f"Source labels not found at {path}. The official split needs TL/VL labels; create them with "
                 "`python -m src.preprocess.source_labels`."
             )
-        return pd.DataFrame({"travel_id": travel_ids, "source": pd.NA, "source_split": pd.NA})
+        return pd.DataFrame({"travel_id": travel_ids, "source": pd.NA, "source_split": pd.NA, "user_id": pd.NA, "completed_at": pd.NA})
     labels = pd.read_csv(path, encoding="utf-8-sig", dtype="string")
     missing = sorted(set(travel_ids) - set(labels["travel_id"]))
     if missing:
         raise ValueError(f"{len(missing)} travel_id values have no source label in {path}: {missing[:10]}")
-    return labels[["travel_id", "source", "source_split"]]
+    # Merged datasets (src.preprocess.service_data) add the service user and completion time.
+    for column in ["user_id", "completed_at"]:
+        if column not in labels.columns:
+            labels[column] = pd.NA
+    return labels[["travel_id", "source", "source_split", "user_id", "completed_at"]]
 
 
 def load_final_dataset(
@@ -174,9 +159,10 @@ def load_final_dataset(
     source_labels_path: Path | None,
     require_source_labels: bool,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    traveler_raw = pd.read_csv(data_dir / TRAVELER_FILENAME, encoding="utf-8-sig")
-    travel_raw = pd.read_csv(data_dir / TRAVEL_FILENAME, encoding="utf-8-sig")
-    sequence_raw = pd.read_csv(data_dir / SEQUENCE_FILENAME, encoding="utf-8-sig")
+    # Read as text: ID codes are categorical, and service rows must not turn integer columns into floats.
+    traveler_raw = pd.read_csv(data_dir / TRAVELER_FILENAME, encoding="utf-8-sig", dtype=str)
+    travel_raw = pd.read_csv(data_dir / TRAVEL_FILENAME, encoding="utf-8-sig", dtype=str)
+    sequence_raw = pd.read_csv(data_dir / SEQUENCE_FILENAME, encoding="utf-8-sig", dtype=str)
     required = {
         TRAVELER_FILENAME: (traveler_raw, {"traveler_id", "residence_code", "gender", "age_grp", "travel_style", "travel_like_code"}),
         TRAVEL_FILENAME: (travel_raw, {"travel_id", "traveler_id", "companion_count", "theme"}),
@@ -189,21 +175,25 @@ def load_final_dataset(
 
     traveler_df = traveler_raw.copy()
     traveler_df["residence_area_code"] = traveler_df["residence_code"].map(normalize_area_code_5digit)
-    traveler_df["preferred_area_codes"] = traveler_df["travel_like_code"].map(lambda value: normalize_preferred_area_list([value]))
+    # AI Hub stores one sido code; service travels store up to three 5-digit codes joined by ';'.
+    traveler_df["preferred_area_codes"] = traveler_df["travel_like_code"].map(normalize_preferred_area_list)
     traveler_df["gender"] = traveler_df["gender"].map(normalize_context)
     traveler_df["age_grp"] = traveler_df["age_grp"].map(normalize_context)
     traveler_df["traveler_style"] = traveler_df["travel_style"].map(normalize_context)
     traveler_df = traveler_df[["traveler_id", "residence_area_code", "preferred_area_codes", "gender", "age_grp", "traveler_style"]]
 
     travel_df = travel_raw.copy()
-    raw_theme_codes = travel_df["theme"].map(normalize_content_id)
-    travel_df["travel_persona"] = travel_df["theme"].map(map_raw_theme_to_persona)
-    unmapped_theme_counts = raw_theme_codes.loc[~raw_theme_codes.isin(RAW_THEME_TO_PERSONA)].value_counts(dropna=False).sort_index()
+    raw_theme_codes = travel_df["theme"].dropna().map(normalize_content_id)
+    unmapped_theme_counts = raw_theme_codes.loc[~raw_theme_codes.isin(RAW_THEME_TO_PERSONA)].value_counts().sort_index()
+    if "travel_persona" in travel_df.columns:
+        # Merged datasets already hold personas 1-7 for both sources (see src.preprocess.personas).
+        travel_df["travel_persona"] = travel_df["travel_persona"].map(normalize_service_persona)
+    else:
+        travel_df["travel_persona"] = travel_df["theme"].map(persona_from_theme)
     travel_df["companion_count_bucket"] = travel_df["companion_count"].map(cap_companion_count)
     labels = load_source_labels(source_labels_path, travel_df["travel_id"], required=require_source_labels)
     travel_df = travel_df.merge(labels, on="travel_id", how="left", validate="one_to_one")
-    travel_df["user_id"] = travel_df["traveler_id"].astype(str)
-    travel_df["completed_at"] = pd.NaT
+    travel_df["user_id"] = travel_df["user_id"].fillna(travel_df["traveler_id"]).astype(str)
     travel_df = travel_df[
         ["travel_id", "traveler_id", "companion_count_bucket", "travel_persona", "source", "source_split", "user_id", "completed_at"]
     ]
@@ -212,7 +202,7 @@ def load_final_dataset(
     seq["content_id"] = seq["content_id"].map(normalize_content_id)
     seq["area_name"] = seq["area"].astype(str).str.strip()
     seq["content_name"] = seq["visit_area_nm"].astype(str).str.strip()
-    seq["area_code"] = seq["area_name"].map(AREA_NAME_TO_CODE).fillna(MISSING_CONTEXT_TOKEN)
+    seq["area_code"] = seq["area_name"].map(SERVICE_AREA_NAME_TO_CODE).fillna(MISSING_CONTEXT_TOKEN)
     seq["day_index"] = pd.to_numeric(seq["day_index"], errors="coerce").astype("Int64")
     seq["visit_order"] = pd.to_numeric(seq["visit_order"], errors="coerce").astype("Int64")
     seq = seq.loc[seq["content_id"].ne("") & seq["area_code"].ne(MISSING_CONTEXT_TOKEN)].copy()
@@ -227,7 +217,7 @@ def load_final_dataset(
         "unmapped_raw_theme_counts": {str(key): int(value) for key, value in unmapped_theme_counts.items()},
         "companion_bucket_counts": {str(key): int(value) for key, value in travel_df["companion_count_bucket"].value_counts().sort_index().items()},
         "source_counts": {
-            f"{source}/{split}": int(count)
+            source_label(source, split): int(count)
             for (source, split), count in travel_df.groupby(["source", "source_split"], dropna=False).size().items()
         },
     }
@@ -401,7 +391,7 @@ def split_travels(
             "travel_counts": {name: len(split_sets[name]) for name in SPLIT_NAMES},
             "source_counts": {
                 name: {
-                    f"{source}/{source_split}": int(count)
+                    source_label(source, source_split): int(count)
                     for (source, source_split), count in assignments.loc[assignments["split"].eq(name)]
                     .groupby(["source", "source_split"], dropna=False)
                     .size()
@@ -942,6 +932,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     data_files = [args.data_dir / name for name in (TRAVELER_FILENAME, TRAVEL_FILENAME, SEQUENCE_FILENAME)]
     if source_labels_path.exists():
         data_files.append(source_labels_path)
+    data_info: dict[str, Any] = {"data_dir": str(args.data_dir), "sha256": {path.name: sha256_file(path) for path in data_files}}
+    manifest_path = args.data_dir / MANIFEST_FILENAME
+    if manifest_path.exists():
+        with open(manifest_path, encoding="utf-8") as fp:
+            manifest = json.load(fp)
+        data_info["dataset_sha256"] = manifest.get("dataset_sha256")
+        data_info["manifest_counts"] = manifest.get("counts")
     metrics = {
         "model_version": args.model_version,
         "vocab_version": vocab.version,
@@ -949,7 +946,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "primary_metric": PRIMARY_METRIC,
         "service_top_k": SERVICE_TOP_K,
         "report_ks": REPORT_KS,
-        "data": {"data_dir": str(args.data_dir), "sha256": {path.name: sha256_file(path) for path in data_files}},
+        "data": data_info,
         "coverage": coverage,
         "sequence_diagnostics": sequence_diagnostics,
         "split": split_report,

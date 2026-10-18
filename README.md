@@ -34,6 +34,18 @@ uv run python -m src.training.shared_next_poi_gru --model-version shared-next-po
 - `--smoke` runs one config for one epoch as a quick check.
 - `split_assignments.csv` in the artifact folder records which travels were used for train, valid, and test.
 
+Add completed service travels from the backend. Put each export pair (`trips_YYYYMMDD.csv`, `trip_items_YYYYMMDD.csv`) in `data\raw\service`, then merge and train on the result:
+
+```bash
+uv run python -m src.preprocess.service_data
+uv run python -m src.training.shared_next_poi_gru --data-dir data\processed\merged --model-version <name>
+```
+
+- Each travel is validated against the CSV spec (area code, persona 1-7, contiguous visit order, item source, ...). An invalid travel is skipped and listed with its reasons in `data\processed\merged\rejected_service_trips.csv`, and the rest of the batch is still merged. Pass `--strict` to make the run fail (exit 1) if any travel is rejected.
+- A `tripId` that appears again replaces its earlier copy; the copy with the latest `completedAt` wins. Service IDs get the prefix `svc_`.
+- AI Hub `theme` codes and service `travelPersona` are stored together as `travel_persona` (1-7). The mapping lives in `src\preprocess\personas.py`.
+- `manifest.json` records `dataset_sha256` (a hash of the four training files), travel counts per source, and rejection counts per field. Training copies the hash and counts into `metrics.json`.
+
 Re-export an existing checkpoint to ONNX:
 
 ```bash
