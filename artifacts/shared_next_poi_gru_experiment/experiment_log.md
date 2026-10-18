@@ -1,0 +1,96 @@
+# Shared Next-POI GRU — training CLI migration log
+
+Training moved from `notebooks/gru_shared_next_poi_masked_experiment.ipynb` (run on Colab) to
+`src/training/shared_next_poi_gru.py`. This log records the checks and runs done during the migration.
+
+## Setup
+
+- Data: `data/processed/final/` (2,000 travels; TL 1,771 / VL 229)
+- TL/VL labels: `data/processed/final/travel_sources.csv`, made with `python -m src.preprocess.source_labels`
+  (travel IDs looked up in the raw AI Hub label zips; every ID was found)
+- Environment: local Windows CPU, torch 2.5.1+cpu, onnxruntime 1.19.2, Python 3.9.5
+- Seed 42, config grid as in the notebook (h48/e16, h64/e16, h64/e32; 8 epochs), context ablation enabled
+
+## Reference: v1 (notebook, Colab, random split)
+
+`artifacts/shared_next_poi_gru_experiment/shared-next-poi-gru-v1/metrics.json`
+
+| | masked_mrr@4 | masked_hit@4 | masked_mrr@10 |
+|---|---:|---:|---:|
+| valid | 0.2267 | 0.3207 | 0.2489 |
+| test | 0.2136 | 0.3078 | 0.2340 |
+| popularity baseline (valid) | 0.2154 | 0.3125 | |
+
+Best config h48/e16. Context ablation gain +0.0053 masked_mrr@4. Split by model_input day rows: 1,652 / 359 / 357.
+
+## Sanity checks before full runs
+
+- Smoke run (`--smoke`, official split, 1 epoch): split 1,505 / 266 / 229 travels, test is VL only;
+  ONNX vs torch max abs diff 4.8e-07; peak working set 359 MB.
+- The new `feature_encoder.pkl` references `src.inference.shared_next_poi.ContextFeatureEncoder` and loads
+  in an interpreter that never imports torch. `OnnxSharedNextPoiRuntime` serves recommendations from it.
+- A first smoke attempt hit `MemoryError` while hashing a 46 KB file. The machine had about 1.4 GB of free
+  commit memory at the time. The rerun under the same conditions passed, so this is environment pressure, not the script.
+
+## Runs
+
+(appended as results arrive)
+
+### Run 1 — `shared-next-poi-gru-v1-repro` (random split, reproduces the notebook)
+
+`uv run python -m src.training.shared_next_poi_gru --model-version shared-next-poi-gru-v1-repro --split-strategy random`
+
+The split matches v1 exactly: sample sizes 3,257 / 736 / 692 and known-POI counts 601 / 835 / 137 are identical.
+
+| | v1 (notebook, Colab) | repro (CLI, local CPU) |
+|---|---:|---:|
+| valid masked_mrr@4 per config (h48/e16, h64/e16, h64/e32) | 0.2267 / 0.2189 / 0.2241 | 0.2240 / 0.2176 / 0.2251 |
+| best config | h48/e16 | h64/e32 |
+| valid masked_mrr@4 (best) | 0.2267 | 0.2251 |
+| test masked_mrr@4 | 0.2136 | 0.2079 |
+| test masked_hit@4 | 0.3078 | 0.2977 |
+| popularity baseline valid masked_mrr@4 | 0.2154 | 0.2158 |
+| context ablation gain | +0.0053 | +0.0006 |
+| rollout test course_recall (empty / one / partial) | 0.334 / 0.778 / 0.934 | 0.325 / 0.773 / 0.933 |
+
+- Per-config valid scores land within ±0.003 of v1. The best config flipped because the top two configs
+  differ by about 0.001, which is inside run-to-run noise (Colab vs. local CPU kernels).
+- The popularity baseline differs by 0.0004, from tie-breaking in `np.argsort` across numpy versions.
+- Rollout constraint gates: area violation 0, duplicates 0, required_recall 1.0, length success 1.0, no rejected rows.
+- Within this random test set, VL travels score higher than TL (masked_mrr@4 0.287 vs 0.199, n=692 samples total).
+- ONNX vs torch max abs diff 2.9e-06. Wall time 708 s, most of it spent in the rollout loop. Peak working set 368 MB.
+- Caveat: the margin over the popularity baseline is small (valid masked_mrr@4 0.2251 vs 0.2158), and the
+  personalization gain from user context is near zero. v1 showed the same pattern.
+
+### Run 2 — `shared-next-poi-gru-v2` (official split: test = AI Hub VL)
+
+`uv run python -m src.training.shared_next_poi_gru --model-version shared-next-poi-gru-v2`
+
+Split: 1,505 train / 266 valid (TL, split by user) / 229 test (all VL travels). No user appears in two splits.
+Samples: 3,487 / 669 / 529. Known POIs: 588 train-input, 843 train-output, 129 unseen.
+
+| | model | popularity baseline |
+|---|---:|---:|
+| valid masked_mrr@4 | 0.2258 | 0.2159 |
+| valid masked_hit@4 | 0.3154 | 0.3019 |
+| **test (VL) masked_mrr@4** | **0.2051** | **0.2042** |
+| **test (VL) masked_hit@4** | **0.2854** | **0.2949** |
+| test (VL) masked_mrr@10 | 0.2251 | 0.2250 |
+
+- Per-config valid masked_mrr@4: 0.2258 / 0.2210 / 0.2256. Best config is h48/e16.
+- Test masked_mrr@4 is 0.2305 on first_poi samples and 0.1803 on next_poi samples.
+- Context ablation gain: +0.0024 masked_mrr@4 on valid.
+- Rollout test course_recall (empty / one / partial / near_all / all): 0.312 / 0.752 / 0.919 / 0.835 / 1.0.
+  All constraint gates pass. No rejected rows.
+- ONNX vs torch max abs diff 1.9e-06. Wall time 428 s. Peak working set 350 MB.
+
+**Finding:** on the held-out VL release the GRU does not beat ranking POIs by train popularity inside the
+area mask: +0.0009 masked_mrr@4 and -0.0095 hit@4 on 529 samples (no significance test run). The valid margin
+(+0.01) does not carry over to test. This is not caused by the new split: on Run 1's random test set the
+model is also below the baseline (masked_mrr@4 0.2079 vs 0.2111, hit@4 0.2977 vs 0.3006). v1 compared against
+the baseline only on valid, so this was never visible. The valid set chooses the epoch and config, so the
+valid margin is optimistic. Any retrained model must beat the popularity baseline on the fixed test set,
+not only the previous model.
+
+`shared-next-poi-gru-v2` is a training-pipeline output, not a deployment candidate. Serving still points at
+`shared-next-poi-gru-v1`.

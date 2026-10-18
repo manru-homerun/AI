@@ -11,6 +11,9 @@ from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import MultiLabelBinarizer, OneHotEncoder
 
 from src.core.config import COURSE_POIS_PER_DAY, ROOT
 from src.schemas.travel import RecommendItem
@@ -43,7 +46,30 @@ class GeneratedCourseStep:
 
 
 class ContextFeatureEncoder:
-    """Runtime-compatible class for notebook-created feature encoder pickles."""
+    """User-context encoder shared by training and serving.
+
+    Training fits and pickles this class, so the pickle only references this torch-free module.
+    Notebook-created pickles (``__main__.ContextFeatureEncoder``) are mapped here by the unpickler;
+    they carry no column attributes, which the runtime fills in from train_config.json.
+    """
+
+    def __init__(self, scalar_context_columns: list[str], preferred_area_column: str) -> None:
+        self.scalar_context_columns = list(scalar_context_columns)
+        self.preferred_area_column = preferred_area_column
+        self.scalar_encoder = Pipeline(
+            steps=[
+                ("imputer", SimpleImputer(strategy="constant", fill_value=MISSING_CONTEXT_TOKEN, keep_empty_features=True)),
+                ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+            ]
+        )
+        self.preferred_encoder = MultiLabelBinarizer()
+        self.output_dim: int | None = None
+
+    def fit(self, df: pd.DataFrame) -> "ContextFeatureEncoder":
+        scalar_features = self.scalar_encoder.fit_transform(self._scalar_frame(df))
+        preferred_features = self.preferred_encoder.fit_transform(self._preferred_values(df))
+        self.output_dim = int(scalar_features.shape[1] + preferred_features.shape[1])
+        return self
 
     def _scalar_frame(self, df: pd.DataFrame) -> pd.DataFrame:
         scalar_frame = df[self.scalar_context_columns]

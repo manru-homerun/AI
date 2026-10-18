@@ -22,7 +22,19 @@ Close running Jupyter kernels before syncing, because Windows can lock packages 
 
 ## Common Commands
 
-Run the shared Next-POI GRU experiment in the notebook, then export the trained checkpoint to ONNX:
+Train the shared Next-POI GRU. One run trains the config grid, exports `model.onnx`, and evaluates the exported artifact through the serving runtime. Outputs go to `artifacts\shared_next_poi_gru_experiment\<model-version>`:
+
+```bash
+uv run python -m src.preprocess.source_labels
+uv run python -m src.training.shared_next_poi_gru --model-version shared-next-poi-gru-v2
+```
+
+- `source_labels` writes `data\processed\final\travel_sources.csv`, which tags each travel as AI Hub TL or VL. The default `--split-strategy official` needs this file. It puts VL (and, once service data exists, the most recent service travels) in the test set, and splits the rest into train/valid by user.
+- `--split-strategy random` reproduces the notebook's 70/15/15 travel split (`shared-next-poi-gru-v1`).
+- `--smoke` runs one config for one epoch as a quick check.
+- `split_assignments.csv` in the artifact folder records which travels were used for train, valid, and test.
+
+Re-export an existing checkpoint to ONNX:
 
 ```bash
 uv run python -m src.inference.export_shared_next_poi_gru_onnx --artifact-dir artifacts\shared_next_poi_gru_experiment\shared-next-poi-gru-v1
