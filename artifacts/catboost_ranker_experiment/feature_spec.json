@@ -1,0 +1,246 @@
+{
+  "model_version": "catboost-ranker-v1",
+  "vocab_source": "artifacts\\shared_next_poi_gru_experiment\\shared-next-poi-gru-v1",
+  "final_cv_config_name": "F2_selected",
+  "config": {
+    "groups": [
+      "position",
+      "popularity",
+      "poi_meta",
+      "context_derived"
+    ],
+    "loss": "YetiRank",
+    "n_neg": 50,
+    "cand_mode": "global",
+    "n_seeds": 1,
+    "params": {
+      "learning_rate": 0.08,
+      "depth": 6,
+      "l2_leaf_reg": 10,
+      "iterations": 3000,
+      "od_wait": 100
+    }
+  },
+  "feature_columns": [
+    "prefix_len",
+    "is_first",
+    "pop_log",
+    "pop_share",
+    "pop_rank_pct",
+    "first_share",
+    "first_ratio",
+    "cand_type=12",
+    "cand_type=14",
+    "cand_type=15",
+    "cand_type=25",
+    "cand_type=28",
+    "cand_type=32",
+    "cand_type=38",
+    "cand_type=39",
+    "last_type=12",
+    "last_type=14",
+    "last_type=15",
+    "last_type=25",
+    "last_type=28",
+    "last_type=32",
+    "last_type=38",
+    "last_type=39",
+    "last_type=BOS",
+    "cand_x",
+    "cand_y",
+    "dist_last_km",
+    "dist_min_prefix_km",
+    "same_type_last",
+    "prefix_same_type_cnt",
+    "same_geo_cell_last",
+    "ctx_is_local",
+    "ctx_area_in_pref",
+    "ctx_residence_in_pref",
+    "ctx_age_num"
+  ],
+  "feature_groups": {
+    "position": [
+      "prefix_len",
+      "is_first"
+    ],
+    "popularity": [
+      "pop_log",
+      "pop_share",
+      "pop_rank_pct",
+      "first_share",
+      "first_ratio"
+    ],
+    "poi_meta": [
+      "cand_type=12",
+      "cand_type=14",
+      "cand_type=15",
+      "cand_type=25",
+      "cand_type=28",
+      "cand_type=32",
+      "cand_type=38",
+      "cand_type=39",
+      "last_type=12",
+      "last_type=14",
+      "last_type=15",
+      "last_type=25",
+      "last_type=28",
+      "last_type=32",
+      "last_type=38",
+      "last_type=39",
+      "last_type=BOS",
+      "cand_x",
+      "cand_y",
+      "dist_last_km",
+      "dist_min_prefix_km",
+      "same_type_last",
+      "prefix_same_type_cnt",
+      "same_geo_cell_last"
+    ],
+    "context_derived": [
+      "ctx_is_local",
+      "ctx_area_in_pref",
+      "ctx_residence_in_pref",
+      "ctx_age_num"
+    ]
+  },
+  "onehot_levels": {
+    "ctx_area": [
+      "11000",
+      "12000",
+      "26000",
+      "27000",
+      "28000",
+      "30000",
+      "41110",
+      "48120"
+    ],
+    "ctx_persona": [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "__MISSING_CONTEXT__"
+    ],
+    "ctx_companion": [
+      "0",
+      "1",
+      "2"
+    ],
+    "ctx_residence_sido": [
+      "11",
+      "26",
+      "27",
+      "28",
+      "29",
+      "30",
+      "31",
+      "36",
+      "41",
+      "42",
+      "43",
+      "44",
+      "45",
+      "46",
+      "47",
+      "48",
+      "50"
+    ],
+    "ctx_gender": [
+      "남",
+      "여"
+    ],
+    "ctx_age": [
+      "20",
+      "30",
+      "40",
+      "50",
+      "60"
+    ],
+    "ctx_style": [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7"
+    ],
+    "ctx_pref_sido": [
+      "11",
+      "26",
+      "27",
+      "28",
+      "29",
+      "30",
+      "31",
+      "41",
+      "42",
+      "43",
+      "44",
+      "45",
+      "46",
+      "47",
+      "48",
+      "50"
+    ],
+    "cand_type": [
+      "12",
+      "14",
+      "15",
+      "25",
+      "28",
+      "32",
+      "38",
+      "39"
+    ],
+    "last_type": [
+      "12",
+      "14",
+      "15",
+      "25",
+      "28",
+      "32",
+      "38",
+      "39",
+      "BOS"
+    ]
+  },
+  "affinity_columns": [
+    "ctx_persona",
+    "ctx_companion",
+    "ctx_residence_sido",
+    "ctx_gender",
+    "ctx_age",
+    "ctx_style",
+    "ctx_pref_sido",
+    "ctx_is_local"
+  ],
+  "affinity_smoothing_m": 5.0,
+  "geo_cell_deg": 0.02,
+  "types": [
+    "12",
+    "14",
+    "15",
+    "25",
+    "28",
+    "32",
+    "38",
+    "39"
+  ],
+  "service_top_k": 4,
+  "primary_metric": "masked_mrr@4",
+  "request_inputs": [
+    "areaCode",
+    "travelPersona",
+    "companionCount",
+    "residenceArea",
+    "gender",
+    "ageGroup",
+    "travelerStyle",
+    "preferredArea",
+    "contentIdSequence/contentIdList"
+  ]
+}
