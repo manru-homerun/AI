@@ -148,3 +148,22 @@ Not measured yet: the real `itemSource` distribution. The service batches live o
 retraining run's `manifest.json` (uploaded as a workflow artifact, `service.item_source_counts`) shows it. Turn
 the weight on only if `user_added` is a meaningful share and a weighted run beats the unweighted one on the fixed test set.
 
+## First dry run on real S3 data (2026-12-22)
+
+`retrain --force --dry-run --no-notify` against the real bucket. Read-only: S3 `mlflow.db` stayed at its 2026-10-18 version.
+Candidate `retrain-20261222-7e87352a` against champion v1 (registry version 1).
+
+- Data: AI Hub TL 1,771 / VL 229, service 7 travels from 4 batches (20260928, 20261019, 20261021, 20261022), 0 rejected.
+  **No batch arrived in the last 7 days (20261215-20261221).** The newest batch is 2026-10-22.
+- `itemSource`: all 97 service items are `unknown`. `user_added` weighting cannot do anything until the backend fills in
+  this column, so it stays off.
+- Optional flag columns (hasChild/hasElderly/hasDisabled) are still missing from all four batches.
+- Comparison: 197 of 230 test travels were in v1's train/valid (v1 used the random split), so only 33 travels / 87
+  samples were compared. Candidate masked_mrr@4 0.2605 vs champion 0.2816 (delta -0.0211). Diversity: POIs 51 vs 55,
+  entropy 5.157 vs 5.166 bits (both within the 10% gate). All serving gates passed.
+- Decision: **held**, because 87 samples < 100 (`--min-compare-samples`). The candidate would also have been held on the delta.
+- On the full test set, the candidate's masked_mrr@4 is 0.2005, below the popularity baseline's 0.2060.
+
+While v1 is champion, most of the fixed test set is excluded, so comparisons are small. They grow only as service
+holdout travels accumulate.
+
