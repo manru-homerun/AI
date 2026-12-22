@@ -14,3 +14,5 @@ artifacts/tiny_gru_onnx_smoke
 artifacts/tiny_gru_prefix_ablation
 artifacts/conditional_gru_decoder_smoke
 requirements.txt
+artifacts
+models

@@ -170,7 +170,12 @@ Target EC2 layout:
   releases/
   shared/
   current -> releases/<commit-sha>
+  models/
+    releases/<model-release>/
+    current -> releases/<model-release>
 ```
+
+The model is not part of the Docker image. Compose mounts `${MODEL_ROOT:-/opt/travel-ai/models}` read-only at `/app/models`, and ai-api loads `/app/models/current`. `current` is a relative symlink, so it also resolves inside the container. Code deploys never change the model. On the first deploy with this layout, `scripts/ec2/model_release.sh bootstrap` seeds `models/` with the repo's `shared-next-poi-gru-v1`; it never touches an existing `current`. Without a model, ai-api still runs: `/ready` returns 503 and the backend endpoints return fallback responses.
 
 Manual first deployment on EC2:
 
@@ -183,6 +188,7 @@ cd /opt/travel-ai
 Copy or unpack a release into `/opt/travel-ai/releases/<commit-sha>`, then:
 
 ```bash
+MODEL_ROOT=/opt/travel-ai/models sh /opt/travel-ai/releases/<commit-sha>/scripts/ec2/model_release.sh bootstrap /opt/travel-ai/releases/<commit-sha>/artifacts/shared_next_poi_gru_experiment/shared-next-poi-gru-v1 bootstrap-shared-next-poi-gru-v1
 ln -sfn /opt/travel-ai/releases/<commit-sha> /opt/travel-ai/current
 cd /opt/travel-ai/current
 docker compose build ai-api

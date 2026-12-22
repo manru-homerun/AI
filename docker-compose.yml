@@ -11,13 +11,16 @@ services:
     expose:
       - "8000"
     environment:
-      SHARED_GRU_ARTIFACT_DIR: ${SHARED_GRU_ARTIFACT_DIR:-/app/artifacts/shared_next_poi_gru_experiment/shared-next-poi-gru-v1}
+      SHARED_GRU_ARTIFACT_DIR: ${SHARED_GRU_ARTIFACT_DIR:-/app/models/current}
       DATA_OPENAPI_KEY: ${DATA_OPENAPI_KEY}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SERVICE_NAME: ${SERVICE_NAME:-travel-ai}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       CENTRAL_TOURISM_BASE_YM: ${CENTRAL_TOURISM_BASE_YM:-202504}
       CENTRAL_TOURISM_API_URL: ${CENTRAL_TOURISM_API_URL:-https://apis.data.go.kr/B551011/LocgoHubTarService1/areaBasedList1}
+    # releases/<name>/ + current -> releases/<name> (relative link, so it also resolves inside the container).
+    volumes:
+      - ${MODEL_ROOT:-/opt/travel-ai/models}:/app/models:ro
     networks:
       - travel-ai
     logging:
