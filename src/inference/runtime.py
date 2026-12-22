@@ -5,6 +5,7 @@ from typing import Any
 from src.core.alerting import notify_discord
 from src.core.config import SETTINGS, Settings
 from src.core.logging import get_logger
+from src.core.metrics import set_model_info
 from src.inference.shared_next_poi import OnnxSharedNextPoiRuntime
 
 
@@ -27,9 +28,10 @@ def initialize_runtimes(settings: Settings = SETTINGS) -> None:
         SHARED_RUNTIME_ERROR = None
         RUNTIME_ERROR = None
         COURSE_RUNTIME_ERROR = None
+        set_model_info(served_model_version())
         logger.info(
             "shared next-POI GRU runtime initialized",
-            extra={"event": "runtime_initialized", "runtime": "shared_next_poi_gru"},
+            extra={"event": "runtime_initialized", "runtime": "shared_next_poi_gru", "model_version": served_model_version()},
         )
     except Exception as exc:
         SHARED_RUNTIME = None
@@ -38,6 +40,7 @@ def initialize_runtimes(settings: Settings = SETTINGS) -> None:
         SHARED_RUNTIME_ERROR = str(exc)
         RUNTIME_ERROR = str(exc)
         COURSE_RUNTIME_ERROR = str(exc)
+        set_model_info(None)
         alert_extra = {
             "event": "runtime_initialization_failure",
             "runtime": "shared_next_poi_gru",
@@ -61,6 +64,10 @@ def is_ready() -> bool:
     return SHARED_RUNTIME is not None
 
 
+def served_model_version() -> str | None:
+    return getattr(SHARED_RUNTIME, "model_version", None)
+
+
 def health_payload() -> dict[str, Any]:
     shared_loaded = SHARED_RUNTIME is not None
     return {
@@ -68,6 +75,7 @@ def health_payload() -> dict[str, Any]:
         "shared_gru_loaded": shared_loaded,
         "tiny_gru_loaded": shared_loaded,
         "course_decoder_loaded": shared_loaded,
+        "model_version": served_model_version(),
     }
 
 

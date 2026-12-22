@@ -209,6 +209,8 @@ node-exporter -> node-exporter:9100/metrics
 
 Prometheus stores time-series data in the `prometheus-data` Docker volume. The Prometheus UI/API and node_exporter are not published through Nginx or host ports.
 
+`/health` and `/ready` report the served `model_version` (from the artifact's `model_version.json`), and `/metrics` exposes it as `api_model_info{model_version=...} 1`. The Grafana dashboard joins it onto the request metrics to show traffic and p95 latency per model version.
+
 Grafana stores application data in the `grafana-data` Docker volume. Grafana provisioning registers the Prometheus data source at `http://prometheus:9090` and loads the default `Travel AI Operations` dashboard on startup. Grafana is bound to EC2 localhost only; use an SSH tunnel from an operator machine:
 
 ```bash
@@ -274,6 +276,7 @@ curl --head http://127.0.0.1:3000/login
 docker compose exec prometheus promtool query instant http://localhost:9090 'up{job="fastapi"}'
 docker compose exec prometheus promtool query instant http://localhost:9090 'up{job="node-exporter"}'
 docker compose exec prometheus promtool query instant http://localhost:9090 'api_http_requests_total'
+docker compose exec prometheus promtool query instant http://localhost:9090 'api_model_info'
 docker compose exec prometheus promtool query instant http://localhost:9090 'histogram_quantile(0.95, sum by (le) (rate(api_http_request_duration_seconds_bucket[5m])))'
 docker compose exec prometheus promtool query instant http://localhost:9090 'node_cpu_seconds_total'
 docker compose exec prometheus promtool query instant http://localhost:9090 'node_memory_MemAvailable_bytes'

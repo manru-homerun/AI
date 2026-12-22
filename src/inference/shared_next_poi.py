@@ -210,6 +210,8 @@ class OnnxSharedNextPoiRuntime:
         self.model_known_pois = load_json(self.artifact_dir / "model_known_pois.json")
         self.feature_encoder = load_pickle_compat(self.artifact_dir / "feature_encoder.pkl")
         self.session = ort.InferenceSession(str(self.artifact_dir / "model.onnx"), providers=["CPUExecutionProvider"])
+        version_path = self.artifact_dir / "model_version.json"
+        self.model_version = str(load_json(version_path)["model_version"]) if version_path.exists() else self.artifact_dir.name
 
         self.content_id_to_token: dict[str, int] = {
             str(content_id): int(token_id)
