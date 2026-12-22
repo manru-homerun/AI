@@ -33,6 +33,7 @@ uv run python -m src.training.shared_next_poi_gru --model-version shared-next-po
 - `--split-strategy random` reproduces the notebook's 70/15/15 travel split (`shared-next-poi-gru-v1`).
 - `--smoke` runs one config for one epoch as a quick check.
 - `split_assignments.csv` in the artifact folder records which travels were used for train, valid, and test.
+- `--max-service-share` (default 0.5) caps service travels at that share of the train/valid pool. All AI Hub TL travels are kept, and the oldest service travels are left out first. `--user-added-weight` (default 1.0, off) weights the loss of labels the user added (`itemSource=user_added`).
 
 Add completed service travels from the backend. Put each export pair (`trips_YYYYMMDD.csv`, `trip_items_YYYYMMDD.csv`) in `data\raw\service`, then merge and train on the result:
 
@@ -70,7 +71,7 @@ uv run python -m src.pipelines.retrain --force --dry-run --no-notify
 2. Merge with `src.preprocess.service_data`. Skip the run when fewer than `RETRAIN_MIN_NEW_TRIPS` (default 100) service travels were added since the last retraining run, whether that run was promoted or held.
 3. Train with the official split (test = AI Hub VL + latest service travels).
 4. Score the candidate and the `champion` with the serving runtime on the same test rows. Test travels the champion trained or validated on (from its `split_assignments.csv`) are left out.
-5. Promote only if every serving gate passes, at least `--min-compare-samples` (default 100) samples remain, and the candidate beats the champion's `masked_mrr@4` by more than `RETRAIN_MIN_IMPROVEMENT` (default 0.0). Otherwise the candidate is still registered, but is held without the alias. `--require-beat-popularity` also holds candidates that do not beat the popularity baseline.
+5. Promote only if every serving gate passes, at least `--min-compare-samples` (default 100) samples remain, and the candidate beats the champion's `masked_mrr@4` by more than `RETRAIN_MIN_IMPROVEMENT` (default 0.0). Otherwise the candidate is still registered, but is held without the alias. `--require-beat-popularity` also holds candidates that do not beat the popularity baseline. Candidates are also held when `poi_coverage@4` (distinct POIs recommended) or `rec_entropy@4` (recommendation entropy) on those rows falls more than `--max-diversity-drop` (default 0.1) below the champion's.
 6. Post the decision and key metrics to Discord (`DISCORD_WEBHOOK_URL`). A separate workflow step reports crashes.
 
 GitHub setup: add the secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `DISCORD_WEBHOOK_URL`. Optionally add the repository variables `S3_BUCKET_NAME`, `RETRAIN_MIN_NEW_TRIPS`, and `RETRAIN_MIN_IMPROVEMENT`. CI installs only the `train` dependency group (`uv sync --no-dev --group train`), with CPU-only torch on Linux.

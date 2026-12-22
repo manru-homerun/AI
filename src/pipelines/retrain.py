@@ -10,8 +10,9 @@ Inputs in S3 (bucket S3_BUCKET_NAME):
 
 Decision:
     skipped   fewer than --min-new-trips service travels since the last retraining run (unless --force)
-    promoted  rollout gates pass and the candidate beats the champion by more than --min-improvement on
-              masked_mrr@4, both scored by the serving runtime on the same test rows
+    promoted  rollout gates pass, recommendation diversity (poi_coverage@4, rec_entropy@4) does not fall more than
+              --max-diversity-drop below the champion's, and the candidate beats the champion by more than
+              --min-improvement on masked_mrr@4, all scored by the serving runtime on the same test rows
     held      otherwise (the candidate is still registered, without the champion alias)
 """
 
@@ -51,6 +52,10 @@ PIPELINE_TAG = "retrain"
 SERVICE_COUNT_TAG = "data.service_travels"
 COMPARISON_KS = (1, 4, 10)
 COMPARISON_METRIC = "masked_mrr@4"
+# Recommendation diversity over the same test samples. Absolute values, not shares of the catalog: a model that
+# learned new destinations has more candidates, and a ratio would then punish it for knowing more.
+DIVERSITY_METRICS = ("poi_coverage@4", "rec_entropy@4")
+DIVERSITY_K = 4
 BATCH_LOOKBACK_DAYS = 7
 DISCORD_USER_AGENT = "travel-ai-retrain/1.0"
 ENV_KEYS = ("S3_AIHUB_PREFIX", "S3_INCOMING_PREFIX", "DISCORD_WEBHOOK_URL", "RETRAIN_MIN_NEW_TRIPS", "RETRAIN_MIN_IMPROVEMENT")
@@ -151,12 +156,16 @@ def runtime_ranking_metrics(runtime: Any, frame: pd.DataFrame, ks: tuple[int, ..
 
     ranks: list[float] = []
     sources: list[str] = []
+    recommended: dict[int, int] = {}
     for row in frame.itertuples(index=False):
         request = request_from_model_row(row)
         sequence = [normalize_content_id(value) for value in row.content_sequence]
         for position, label in enumerate(sequence):
             prefix = sequence[:position]
             scores = runtime.apply_candidate_mask(runtime.run_logits(request, prefix), str(row.area_code), prefix)
+            finite = np.flatnonzero(np.isfinite(scores))
+            for token in finite[np.argsort(-scores[finite], kind="stable")][:DIVERSITY_K]:
+                recommended[int(token)] = recommended.get(int(token), 0) + 1
             token = runtime.content_id_to_token.get(label)
             if token is None or not np.isfinite(scores[token]):
                 ranks.append(np.inf)
@@ -176,8 +185,13 @@ def runtime_ranking_metrics(runtime: Any, frame: pd.DataFrame, ks: tuple[int, ..
             metrics[f"masked_mrr@{k}"] = float(np.where(hit, 1.0 / selected, 0.0).mean())
         return metrics
 
+    overall = summarize(np.ones(rank_array.size, dtype=bool))
+    if recommended:
+        shares = np.asarray(list(recommended.values()), dtype=float) / sum(recommended.values())
+        overall["poi_coverage@4"] = len(recommended)
+        overall["rec_entropy@4"] = float(-(shares * np.log2(shares)).sum())
     return {
-        "overall": summarize(np.ones(rank_array.size, dtype=bool)),
+        "overall": overall,
         "by_source": {key: summarize(source_array == key) for key in sorted(set(sources))},
     }
 
@@ -227,6 +241,7 @@ def decide(
     min_improvement: float,
     beats_popularity: bool | None,
     min_compare_samples: int,
+    max_diversity_drop: float = 0.1,
 ) -> tuple[str, str]:
     failed = [name for name, ok in gates.items() if not ok]
     if failed:
@@ -238,6 +253,13 @@ def decide(
     samples = int(comparison["candidate"]["overall"].get("samples", 0))
     if samples < min_compare_samples:
         return "held", f"비교 표본 {samples}개 < 기준 {min_compare_samples}개 (champion이 학습한 test trip 제외 후)"
+    candidate, champion = comparison["candidate"]["overall"], comparison["champion"].get("overall", {})
+    for metric in DIVERSITY_METRICS:
+        if metric in candidate and metric in champion and candidate[metric] < champion[metric] * (1.0 - max_diversity_drop):
+            return "held", (
+                f"추천 다양성 {metric} 후보 {candidate[metric]:.2f} < champion {champion[metric]:.2f}의 "
+                f"{1.0 - max_diversity_drop:.0%}"
+            )
     delta = comparison["delta"]
     if delta > min_improvement:
         return "promoted", f"{COMPARISON_METRIC} champion 대비 {delta:+.4f} (기준 {min_improvement:+.4f} 초과)"
@@ -313,6 +335,10 @@ def discord_message(result: RetrainResult, run_url: str | None) -> str:
         lines.append(
             f"**test masked_hit@4:** 후보 {_fmt(candidate_overall.get('masked_hit@4'))} / champion {_fmt(champion_overall.get('masked_hit@4'))}"
         )
+        lines.append(
+            f"**추천 다양성 (top-4):** POI 수 후보 {_fmt(candidate_overall.get('poi_coverage@4'))} / champion {_fmt(champion_overall.get('poi_coverage@4'))}, "
+            f"entropy 후보 {_fmt(candidate_overall.get('rec_entropy@4'))} / champion {_fmt(champion_overall.get('rec_entropy@4'))}"
+        )
         if comparison.get("champion_split_known") is False:
             lines.append("**주의:** champion의 학습 split을 알 수 없어 겹치는 trip을 제외하지 못했습니다.")
         failed = [name for name, ok in result.gates.items() if not ok]
@@ -367,6 +393,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-new-trips", type=int, default=None, help="Default: RETRAIN_MIN_NEW_TRIPS or 100")
     parser.add_argument("--min-improvement", type=float, default=None, help="Default: RETRAIN_MIN_IMPROVEMENT or 0.0")
     parser.add_argument("--min-compare-samples", type=int, default=100, help="Hold when fewer next-POI samples remain for the champion comparison")
+    parser.add_argument("--max-diversity-drop", type=float, default=0.1, help="Hold when poi_coverage@4 or rec_entropy@4 falls more than this share below the champion's")
     parser.add_argument("--require-beat-popularity", action="store_true", help="Also hold candidates that do not beat the popularity baseline")
     parser.add_argument("--force", action="store_true", help="Train even when there are too few new service travels")
     parser.add_argument("--dry-run", action="store_true", help="Train and compare, but write nothing to MLflow")
@@ -458,7 +485,9 @@ def run(args: argparse.Namespace, s3: Any | None = None) -> RetrainResult:
     beats_popularity = None
     if args.require_beat_popularity:
         beats_popularity = result.candidate_metrics.get("test.masked_mrr_at_4_minus_popularity", 0.0) > 0
-    result.decision, result.reason = decide(result.gates, result.comparison, min_improvement, beats_popularity, args.min_compare_samples)
+    result.decision, result.reason = decide(
+        result.gates, result.comparison, min_improvement, beats_popularity, args.min_compare_samples, args.max_diversity_drop
+    )
     if args.dry_run:
         result.reason += " (dry-run: MLflow에 기록하지 않음)"
         return result

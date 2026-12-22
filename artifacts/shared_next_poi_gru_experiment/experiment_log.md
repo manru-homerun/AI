@@ -119,3 +119,28 @@ connection refused, not timeouts, so it recovered as soon as ai-api listened aga
 longer window. `package_model` refuses a model that fails to load, so the broken case should only happen through
 corruption after validation.
 
+## Feedback-loop guards (2026-12-22)
+
+The model's own recommendations come back as service data (`itemSource` = `ai_course` / `ai_suggestion`). Training only
+on them would narrow recommendations to what the model already favors. Three guards:
+
+- **Service share cap** (`--max-service-share`, default 0.5): in the official split, service travels are at most half of
+  the train/valid pool. Every AI Hub TL travel is always kept, and the oldest service travels are left out first.
+  The fixed test set (AI Hub VL + latest service holdout) does not change. The cap applies only when the pool has
+  AI Hub travels, which the retraining pipeline always includes.
+- **Diversity gate** (`retrain --max-diversity-drop`, default 0.10): the champion comparison also reports
+  `poi_coverage@4` (distinct POIs across all top-4 lists) and `rec_entropy@4` (entropy in bits of those
+  recommendations), on the same test samples for both models. A candidate is held if either value is more than 10%
+  below the champion's. These are absolute values, not shares of the catalog: a model that learned new destinations has
+  more candidates, and a ratio would then penalize it for knowing more.
+- **user_added weight** (`--user-added-weight`, default 1.0 = off): multiplies the loss of train labels whose
+  `itemSource` is `user_added`, i.e. POIs people chose themselves rather than accepted from the model.
+
+Regression check: a `--smoke` run on `data/processed/final` (AI Hub only) with the code before and after these changes gives
+identical train loss, valid/test/rollout/popularity metrics, and sample sizes. Only the split report gains
+`max_service_share` / `capped_service_travels` (0).
+
+Not measured yet: the real `itemSource` distribution. The service batches live only in S3 `incoming/`. The first
+retraining run's `manifest.json` (uploaded as a workflow artifact, `service.item_source_counts`) shows it. Turn
+the weight on only if `user_added` is a meaningful share and a weighted run beats the unweighted one on the fixed test set.
+

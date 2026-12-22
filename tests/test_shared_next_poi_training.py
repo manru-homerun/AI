@@ -207,3 +207,63 @@ def test_pickled_encoder_round_trips(tmp_path: Path) -> None:
     restored = load_pickle_compat(path)
     assert (restored.transform(frame) == encoder.transform(frame)).all()
     assert encoder.output_dim == restored.transform(frame).shape[1]
+
+
+def capped_split(max_service_share: float) -> tuple[pd.DataFrame, dict]:
+    service = [
+        {"travel_id": f"svc{idx:02d}", "user_id": f"s{idx}", "source": "service", "source_split": pd.NA, "completed_at": f"2026-10-{idx + 1:02d}T12:00:00+09:00"}
+        for idx in range(30)
+    ]
+    rows = [*service, *aihub_rows("tl", 10, "TL"), *aihub_rows("vl", 2, "VL")]
+    return training.split_travels(travel_frame(rows), "official", service_holdout_fraction=0.1, max_service_share=max_service_share)
+
+
+def test_service_share_cap_keeps_all_aihub_and_the_newest_service_travels() -> None:
+    uncapped, uncapped_report = capped_split(1.0)
+    capped, report = capped_split(0.5)
+    assert uncapped_report["capped_service_travels"] == 0
+
+    pool = capped.loc[capped["split"].isin(["train", "valid"])]
+    service_pool = pool.loc[pool["source"].eq("service"), "travel_id"]
+    assert pool["source_split"].eq("TL").sum() == 10  # every TL travel stays
+    assert len(service_pool) == 10 and report["capped_service_travels"] == 17  # 27 service in the pool, capped at 10
+    assert sorted(service_pool) == [f"svc{idx:02d}" for idx in range(17, 27)]  # the oldest are left out
+    test_ids = lambda frame: sorted(frame.loc[frame["split"].eq("test"), "travel_id"])  # noqa: E731
+    assert test_ids(capped) == test_ids(uncapped)  # the fixed test set does not move
+
+
+class FixedLogits(training.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logits = training.nn.Parameter(training.torch.tensor([2.0, 0.5, -1.0]))
+
+    def forward(self, user_features, sequences, lengths):
+        return self.logits.expand(user_features.size(0), -1)
+
+
+def epoch_loss(samples: list[dict]) -> float:
+    return training.run_epoch(FixedLogits(), training.make_loader(samples, batch_size=8, shuffle=False), training.torch.device("cpu"))
+
+
+def test_user_added_weight_scales_only_the_weighted_labels() -> None:
+    samples = [{"prefix": [1], "user_features": training.np.zeros(2, dtype="float32"), "label": label} for label in (0, 1, 2)]
+    per_sample = -training.torch.log_softmax(training.torch.tensor([2.0, 0.5, -1.0]), dim=0).numpy()
+    assert epoch_loss(samples) == pytest.approx(per_sample.mean(), rel=1e-6)
+    assert epoch_loss([{**sample, "weight": 1.0} for sample in samples]) == pytest.approx(per_sample.mean(), rel=1e-6)
+    weighted = [{**sample, "weight": 3.0 if sample["label"] == 2 else 1.0} for sample in samples]
+    assert epoch_loss(weighted) == pytest.approx((per_sample[0] + per_sample[1] + 3 * per_sample[2]) / 5, rel=1e-6)
+
+
+def test_user_added_labels_get_the_weight_in_training(tmp_path: Path) -> None:
+    data_dir = tmp_path / "final"
+    write_synthetic_final_dataset(data_dir)
+    sequence_path = data_dir / training.SEQUENCE_FILENAME
+    sequence = pd.read_csv(sequence_path, dtype=str, encoding="utf-8-sig")
+    sequence["item_source"] = sequence["visit_order"].map({"1": "ai_course", "2": "ai_course", "3": "user_added", "4": "ai_suggestion"})
+    sequence.to_csv(sequence_path, index=False, encoding="utf-8-sig")
+    args = ["--model-version", "weighted", "--data-dir", str(data_dir), "--artifact-root", str(tmp_path / "artifacts"), "--smoke"]
+
+    metrics = training.main([*args, "--user-added-weight", "2.0"])
+    # One user_added label per train travel day (visit 3 of 4).
+    assert metrics["loss_weighting"] == {"user_added_weight": 2.0, "weighted_train_samples": metrics["sample_sizes"]["train"] // 4}
+    assert training.main([*args, "--overwrite"])["loss_weighting"]["weighted_train_samples"] == 0

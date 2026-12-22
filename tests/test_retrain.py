@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -92,6 +93,46 @@ def test_decide_rules() -> None:
     assert retrain.decide(gates, {**with_champion, "delta": 0.0}, 0.0, None, 100)[0] == "held"  # ties stay with the champion
     assert retrain.decide(gates, with_champion, 0.0, None, 500)[0] == "held"
     assert retrain.decide(gates, with_champion, 0.0, False, 100)[0] == "held"
+
+
+def test_decide_holds_when_recommendations_get_less_diverse() -> None:
+    gates = {"no_area_violation": True}
+    champion = {"samples": 300, "poi_coverage@4": 100, "rec_entropy@4": 6.0}
+    comparison = {"candidate": {"overall": {**champion, "poi_coverage@4": 85}}, "champion": {"overall": champion}, "delta": 0.05}
+    decision, reason = retrain.decide(gates, comparison, 0.0, None, 100, max_diversity_drop=0.1)
+    assert decision == "held" and "poi_coverage@4" in reason
+    assert retrain.decide(gates, comparison, 0.0, None, 100, max_diversity_drop=0.2)[0] == "promoted"
+    comparison["candidate"]["overall"].update({"poi_coverage@4": 100, "rec_entropy@4": 5.0})
+    assert "rec_entropy@4" in retrain.decide(gates, comparison, 0.0, None, 100, max_diversity_drop=0.1)[1]
+
+
+class FakeRuntime:
+    """Six POIs; the scores always rank a, b, c, d first, and f is never a candidate."""
+
+    content_id_to_token = {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "f": 5}
+
+    def run_logits(self, request, prefix):
+        return np.asarray([6.0, 5.0, 4.0, 3.0, 2.0, 1.0])
+
+    def apply_candidate_mask(self, scores, area_code, prefix):
+        scores = scores.copy()
+        scores[5] = -np.inf
+        for content_id in prefix:
+            scores[self.content_id_to_token[content_id]] = -np.inf
+        return scores
+
+
+def test_runtime_metrics_report_recommendation_diversity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.training import shared_next_poi_gru as training
+
+    monkeypatch.setattr(training, "request_from_model_row", lambda row: {})
+    frame = pd.DataFrame([{"content_sequence": ["a", "e"], "area_code": "11000", "source": "service", "source_split": pd.NA}])
+    overall = retrain.runtime_ranking_metrics(FakeRuntime(), frame)["overall"]
+    # Position 0 recommends a, b, c, d; position 1 (prefix a) recommends b, c, d, e.
+    assert overall["poi_coverage@4"] == 5
+    shares = np.asarray([1, 2, 2, 2, 1]) / 8
+    assert overall["rec_entropy@4"] == pytest.approx(float(-(shares * np.log2(shares)).sum()))
+    assert overall["masked_hit@1"] == 0.5  # a is ranked first; e comes fourth once a is excluded
 
 
 def test_too_few_new_trips_skips_without_training(env: dict) -> None:

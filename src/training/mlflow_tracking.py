@@ -254,6 +254,8 @@ def training_params(args: Any, metrics: dict[str, Any]) -> dict[str, str]:
         "valid_fraction": args.valid_fraction,
         "test_fraction": args.test_fraction,
         "service_holdout_fraction": args.service_holdout_fraction,
+        "max_service_share": args.max_service_share,
+        "user_added_weight": args.user_added_weight,
         "seed": args.seed,
         "smoke": args.smoke,
         "context_ablation": metrics["context_ablation"]["run"],

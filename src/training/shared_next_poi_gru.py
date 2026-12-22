@@ -75,6 +75,10 @@ PRIMARY_METRIC = "masked_mrr@4"
 SELECTION_METRIC = "valid.overall.masked_mrr@4"
 SPLIT_STRATEGIES = ("official", "random")
 SPLIT_NAMES = ("train", "valid", "test")
+# Feedback-loop guard: service travels may be at most this share of the train/valid pool (AI Hub TL is always kept
+# in full), so the model keeps learning from data it did not influence.
+MAX_SERVICE_SHARE = 0.5
+USER_ADDED_SOURCE = "user_added"
 
 TRAVELER_FILENAME = FINAL_TRAVELER_FILENAME
 TRAVEL_FILENAME = FINAL_TRAVEL_FILENAME
@@ -205,6 +209,8 @@ def load_final_dataset(
     seq["area_code"] = seq["area_name"].map(SERVICE_AREA_NAME_TO_CODE).fillna(MISSING_CONTEXT_TOKEN)
     seq["day_index"] = pd.to_numeric(seq["day_index"], errors="coerce").astype("Int64")
     seq["visit_order"] = pd.to_numeric(seq["visit_order"], errors="coerce").astype("Int64")
+    if "item_source" not in seq.columns:  # AI Hub-only datasets
+        seq["item_source"] = pd.NA
     seq = seq.loc[seq["content_id"].ne("") & seq["area_code"].ne(MISSING_CONTEXT_TOKEN)].copy()
     seq = seq.sort_values(["travel_id", "day_index", "visit_order"], kind="mergesort")
 
@@ -275,7 +281,7 @@ def build_model_input(seq: pd.DataFrame, travel_df: pd.DataFrame, traveler_df: p
     }
     day_sequences = (
         day_seq_source.groupby(["travel_id", "day_index", "area_code"], sort=False)
-        .agg(content_sequence=("content_id", list), area_sequence=("area_code", list))
+        .agg(content_sequence=("content_id", list), area_sequence=("area_code", list), item_source_sequence=("item_source", list))
         .reset_index()
     )
     day_sequences["sequence_len"] = day_sequences["content_sequence"].map(len)
@@ -304,11 +310,27 @@ def _travel_table(model_input: pd.DataFrame) -> pd.DataFrame:
     return travels.reset_index(drop=True)
 
 
+def _cap_service_travels(pool: pd.DataFrame, max_service_share: float) -> set[str]:
+    """Service travel_ids to leave out so service is at most max_service_share of the pool. Oldest go first.
+    A pool without AI Hub travels has nothing to anchor the share to and is left as it is."""
+    is_service = pool["source"].eq(SERVICE_SOURCE)
+    n_service, n_other = int(is_service.sum()), int((~is_service).sum())
+    if max_service_share >= 1.0 or n_service == 0 or n_other == 0:
+        return set()
+    allowed = int(np.floor(max_service_share * n_other / (1.0 - max_service_share)))
+    if n_service <= allowed:
+        return set()
+    service = pool.loc[is_service].assign(_completed=pd.to_datetime(pool.loc[is_service, "completed_at"], errors="coerce", utc=True))
+    service = service.sort_values(["_completed", "travel_id"], kind="mergesort", na_position="first")
+    return set(service["travel_id"].iloc[: n_service - allowed])
+
+
 def _official_split(
     travels: pd.DataFrame,
     valid_fraction: float,
     service_holdout_fraction: float,
     seed: int,
+    max_service_share: float = MAX_SERVICE_SHARE,
 ) -> tuple[dict[str, set[str]], dict[str, Any]]:
     is_aihub = travels["source"].eq(AIHUB_SOURCE)
     is_service = travels["source"].eq(SERVICE_SOURCE)
@@ -341,6 +363,10 @@ def _official_split(
         report["dropped_service_travels_of_holdout_users"] = len(dropped_ids)
 
     pool = travels.loc[(is_service | travels["source_split"].eq("TL")) & ~travels["travel_id"].isin(test_ids | dropped_ids)]
+    capped_ids = _cap_service_travels(pool, max_service_share)
+    pool = pool.loc[~pool["travel_id"].isin(capped_ids)]
+    report["max_service_share"] = max_service_share
+    report["capped_service_travels"] = len(capped_ids)
     users = sorted(pool["user_key"].unique())
     if len(users) < 2:
         raise ValueError("Need at least two users outside the test set to build train/valid splits")
@@ -361,6 +387,7 @@ def split_travels(
     test_fraction: float = 0.15,
     service_holdout_fraction: float = 0.15,
     seed: int = SEED,
+    max_service_share: float = MAX_SERVICE_SHARE,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Assign every travel to train/valid/test. Returns (assignments, report)."""
     travels = _travel_table(model_input)
@@ -371,7 +398,7 @@ def split_travels(
         split_sets = {"train": set(train_ids), "valid": set(valid_ids), "test": set(test_ids)}
         report: dict[str, Any] = {}
     elif strategy == "official":
-        split_sets, report = _official_split(travels, valid_fraction, service_holdout_fraction, seed)
+        split_sets, report = _official_split(travels, valid_fraction, service_holdout_fraction, seed, max_service_share)
     else:
         raise ValueError(f"Unknown split strategy {strategy!r}; expected one of {SPLIT_STRATEGIES}")
 
@@ -486,6 +513,7 @@ def make_next_poi_samples(df: pd.DataFrame, encoder: ContextFeatureEncoder, spac
     samples: list[dict[str, Any]] = []
     for row_idx, row in enumerate(df.itertuples(index=False)):
         content_sequence = [normalize_content_id(value) for value in row.content_sequence]
+        item_sources = getattr(row, "item_source_sequence", None) or [pd.NA] * len(content_sequence)
         for target_pos, label_content_id in enumerate(content_sequence):
             prefix_content_ids = content_sequence[:target_pos]
             samples.append(
@@ -500,6 +528,7 @@ def make_next_poi_samples(df: pd.DataFrame, encoder: ContextFeatureEncoder, spac
                     "label": int(space.vocab.content_id_to_token[label_content_id]),
                     "label_content_id": label_content_id,
                     "sample_kind": "first_poi" if target_pos == 0 else "next_poi",
+                    "item_source": item_sources[target_pos],
                 }
             )
     return samples
@@ -580,12 +609,15 @@ def collate_batch(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     sequences = torch.zeros((len(batch), int(lengths.max().item())), dtype=torch.long)
     for idx, item in enumerate(batch):
         sequences[idx, : len(item["prefix"])] = torch.tensor(item["prefix"], dtype=torch.long)
-    return {
+    collated = {
         "user_features": torch.tensor(np.stack([item["user_features"] for item in batch]), dtype=torch.float32),
         "sequences": sequences,
         "lengths": lengths,
         "labels": torch.tensor([item["label"] for item in batch], dtype=torch.long),
     }
+    if "weight" in batch[0]:
+        collated["weights"] = torch.tensor([item["weight"] for item in batch], dtype=torch.float32)
+    return collated
 
 
 def make_loader(samples: list[dict[str, Any]], batch_size: int, shuffle: bool) -> DataLoader:
@@ -596,12 +628,17 @@ def run_epoch(model: nn.Module, loader: DataLoader, device: torch.device, optimi
     is_train = optimizer is not None
     model.train(is_train)
     loss_fn = nn.CrossEntropyLoss()
+    weighted_loss_fn = nn.CrossEntropyLoss(reduction="none")
     total_loss, total_rows = 0.0, 0
     for batch in loader:
         batch = {key: value.to(device) for key, value in batch.items()}
         with torch.set_grad_enabled(is_train):
             logits = model(batch["user_features"], batch["sequences"], batch["lengths"])
-            loss = loss_fn(logits, batch["labels"])
+            if "weights" in batch:
+                weights = batch["weights"]
+                loss = (weighted_loss_fn(logits, batch["labels"]) * weights).sum() / weights.sum()
+            else:
+                loss = loss_fn(logits, batch["labels"])
             if is_train:
                 optimizer.zero_grad()
                 loss.backward()
@@ -839,6 +876,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--valid-fraction", type=float, default=0.15)
     parser.add_argument("--test-fraction", type=float, default=0.15, help="random strategy only")
     parser.add_argument("--service-holdout-fraction", type=float, default=0.15, help="official strategy only")
+    parser.add_argument("--max-service-share", type=float, default=MAX_SERVICE_SHARE, help="official strategy only: cap on service travels in train/valid (1.0 = no cap)")
+    parser.add_argument("--user-added-weight", type=float, default=1.0, help="Loss weight of train labels the user added (itemSource=user_added); 1.0 = off")
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--skip-context-ablation", action="store_true")
@@ -853,6 +892,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
+    if not 0.0 < args.max_service_share <= 1.0:
+        raise ValueError("--max-service-share must be in (0, 1]")
+    if args.user_added_weight <= 0.0:
+        raise ValueError("--user-added-weight must be positive")
     started = time.perf_counter()
     started_at = time.time()
     artifact_dir = (args.artifact_root / args.model_version).resolve()
@@ -881,6 +924,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         test_fraction=args.test_fraction,
         service_holdout_fraction=args.service_holdout_fraction,
         seed=args.seed,
+        max_service_share=args.max_service_share,
     )
     assignments.to_csv(artifact_dir / "split_assignments.csv", index=False, encoding="utf-8-sig")
     split_of = dict(zip(assignments["travel_id"], assignments["split"]))
@@ -895,6 +939,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     space = CandidateSpace(vocab, frames["train"])
     samples = {name: make_next_poi_samples(frame, encoder, space) for name, frame in frames.items()}
     label_counts = pd.Series([sample["label_content_id"] for sample in samples["train"]]).value_counts()
+    weighted_train_samples = 0
+    if args.user_added_weight != 1.0:
+        for sample in samples["train"]:
+            is_user_added = sample["item_source"] == USER_ADDED_SOURCE
+            sample["weight"] = args.user_added_weight if is_user_added else 1.0
+            weighted_train_samples += int(is_user_added)
 
     results, best_model, best_result = [], None, None
     for config in grid:
@@ -956,6 +1006,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "sequence_diagnostics": sequence_diagnostics,
         "split": split_report,
         "sample_sizes": {name: len(items) for name, items in samples.items()},
+        "loss_weighting": {"user_added_weight": args.user_added_weight, "weighted_train_samples": weighted_train_samples},
         "model_known_poi_metadata": space.metadata(args.model_version),
         "class_imbalance": {
             "train_label_classes": int(label_counts.size),
