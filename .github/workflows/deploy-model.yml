@@ -1,0 +1,138 @@
+name: Deploy Model
+
+# Puts a registered model on EC2 without a code release: retrain.yml calls this after a promotion, and it can be
+# run by hand to deploy or roll back to any registry version (blank = the current champion). The model is
+# validated here first; on EC2 scripts/ec2/model_release.sh swaps it in and rolls back if ai-api is not healthy.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Registry version to deploy (blank = champion)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Same group as deploy-ec2.yml, so a model swap never overlaps a code deploy.
+    concurrency:
+      group: deploy-ec2
+      cancel-in-progress: false
+    env:
+      EC2_APP_DIR: ${{ secrets.EC2_APP_DIR || '/opt/travel-ai' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ap-northeast-2
+      AWS_DEFAULT_REGION: ap-northeast-2
+      S3_BUCKET_NAME: ${{ vars.S3_BUCKET_NAME || 'yadan-ai-bucket' }}
+      S3_MLFLOW_PREFIX: mlflow/
+      MLFLOW_TRACKING_URI: sqlite:///mlruns/mlflow.db
+      MLFLOW_ARTIFACT_LOCATION: s3://${{ vars.S3_BUCKET_NAME || 'yadan-ai-bucket' }}/mlflow/artifacts
+      MLFLOW_EXPERIMENT_NAME: shared-next-poi-gru
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.21"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev --group train
+
+      # Read-only on MLflow. Exits 1 (and nothing reaches EC2) if the model fails validation.
+      - name: Package and validate model
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          args=()
+          if [ -n "${INPUT_VERSION}" ]; then args+=(--version "${INPUT_VERSION}"); fi
+          uv run --no-sync python -m src.pipelines.package_model --out-dir build/model "${args[@]}"
+          cat build/model/release.env >> "$GITHUB_ENV"
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          install -m 600 /dev/null ~/.ssh/deploy_key
+          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Upload model package
+        run: |
+          INCOMING="${EC2_APP_DIR}/shared/model-incoming"
+          ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" "mkdir -p '${INCOMING}'"
+          scp -i ~/.ssh/deploy_key "build/model/${RELEASE_NAME}.tar.gz" scripts/ec2/model_release.sh \
+            "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:${INCOMING}/"
+
+      # 443 is open only to the backend, so the HTTPS check runs on EC2 itself (as in deploy-ec2.yml).
+      - name: Swap model on EC2
+        env:
+          REMOTE_HEALTHCHECK_URL: https://${{ secrets.EC2_HOST }}/health
+        run: |
+          ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" \
+            "EC2_APP_DIR='${EC2_APP_DIR}' RELEASE_NAME='${RELEASE_NAME}' MODEL_VERSION='${MODEL_VERSION}' HEALTHCHECK_URL='${REMOTE_HEALTHCHECK_URL}' bash -s" <<'EOF'
+          set -uo pipefail
+          INCOMING="${EC2_APP_DIR}/shared/model-incoming"
+          MODEL_ROOT="${EC2_APP_DIR}/models" sh "${INCOMING}/model_release.sh" deploy \
+            "${INCOMING}/${RELEASE_NAME}.tar.gz" "${RELEASE_NAME}" "${MODEL_VERSION}"
+          status=$?
+          rm -f "${INCOMING}/${RELEASE_NAME}.tar.gz"
+          if [ "${status}" -ne 0 ]; then
+            exit "${status}"
+          fi
+          for attempt in $(seq 1 15); do
+            BODY="$(curl -sS --max-time 5 "${HEALTHCHECK_URL}" || true)"
+            case "${BODY}" in
+              *"\"model_version\":\"${MODEL_VERSION}\""*)
+                echo "external healthcheck reports ${MODEL_VERSION}"
+                exit 0
+                ;;
+            esac
+            echo "external healthcheck (${attempt}/15): ${BODY:-no answer}"
+            sleep 2
+          done
+          exit 1
+          EOF
+
+      - name: Notify Discord
+        if: always() && env.DISCORD_WEBHOOK_URL != ''
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, urllib.request
+          version = f"v{os.environ.get('REGISTRY_VERSION', '?')} `{os.environ.get('MODEL_VERSION', '?')}`"
+          if os.environ["JOB_STATUS"] == "success":
+              content = f"**[모델 배포] 완료 ✅**\n\n**버전:** {version}\n**실행 로그:** {os.environ['RUN_URL']}"
+          else:
+              content = (
+                  f"**[모델 배포] 실패 ❌**\n\n**버전:** {version}\n"
+                  "**상태:** 검증 실패면 EC2는 그대로이고, 교체 후 실패면 이전 모델로 자동 롤백됩니다. 로그에서 확인하세요.\n"
+                  f"**실행 로그:** {os.environ['RUN_URL']}"
+              )
+          request = urllib.request.Request(
+              os.environ["DISCORD_WEBHOOK_URL"],
+              data=json.dumps({"content": content}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "travel-ai-deploy-model/1.0"},
+              method="POST",
+          )
+          urllib.request.urlopen(request, timeout=10)
+          EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

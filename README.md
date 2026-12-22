@@ -75,6 +75,14 @@ uv run python -m src.pipelines.retrain --force --dry-run --no-notify
 
 GitHub setup: add the secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `DISCORD_WEBHOOK_URL`. Optionally add the repository variables `S3_BUCKET_NAME`, `RETRAIN_MIN_NEW_TRIPS`, and `RETRAIN_MIN_IMPROVEMENT`. CI installs only the `train` dependency group (`uv sync --no-dev --group train`), with CPU-only torch on Linux.
 
+A promotion deploys itself: `retrain.yml` then runs `.github/workflows/deploy-model.yml` for the new version. Run that workflow by hand (`workflow_dispatch`, `version` blank = champion) to redeploy or roll back to any registry version. It shares the `deploy-ec2` concurrency group, so it never overlaps a code deploy.
+
+1. `src.pipelines.package_model` downloads the version (read-only on MLflow), loads it with the serving runtime, and checks a course and a recommendation in every supported area. A model that fails is never sent to EC2. Package one locally with `uv run python -m src.pipelines.package_model [--version <n>]`, which writes `build\model\<release>.tar.gz` and `release.env`.
+2. On EC2, `scripts/ec2/model_release.sh deploy` unpacks the package as `models/releases/v<n>-<model_version>`, points `models/current` at it, restarts ai-api, and waits until `/health` reports the new `model_version`. If that fails, it points `current` back at the previous release and restarts ai-api again. A package with missing files is refused before anything changes.
+3. `https://<EC2_HOST>/health` is checked on EC2 through nginx, and the result is posted to Discord.
+
+A restart means a few seconds of 502s while ai-api loads (about 7 s measured locally). It needs the same secrets as the code deploy (`EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, optional `EC2_APP_DIR`), plus the AWS keys and `DISCORD_WEBHOOK_URL`.
+
 Re-export an existing checkpoint to ONNX:
 
 ```bash

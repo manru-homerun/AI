@@ -102,3 +102,20 @@ The notebook did not save v1's split, so `shared-next-poi-gru-v1/split_assignmen
 It matches Run 1's split travel-for-travel, and its day-row counts per split (1,652 / 359 / 357) equal
 v1's recorded `split_sizes`. The retraining pipeline uses it to exclude test travels that v1 trained or
 validated on before comparing a candidate with v1.
+
+## Model deployment: local switch test (2026-12-22)
+
+Local Docker Desktop stack (ai-api + nginx with a self-signed certificate, the models root as a named volume) and the
+real `scripts/ec2/model_release.sh deploy`. A client called `/recommend` through nginx every 100 ms the whole time.
+
+| Scenario | Script result | Non-200 responses | Container restarts |
+|---|---|---|---|
+| v1 -> v2 (`package_model` output) | deployed, `/health` reports v2 | 47 x 502 over 6.9 s | 0 |
+| v2 -> broken `model.onnx` | degraded seen on first answer, rolled back to v2, exit 1 | 58 x 502 over 10.5 s (two restarts) | 0 |
+| v2 -> package missing `poi_master.csv` | refused before the swap, exit 1 | 0 | 0 |
+
+The 502 window is exactly uvicorn's shutdown-to-"Uvicorn running" time (imports and model load). nginx got
+connection refused, not timeouts, so it recovered as soon as ai-api listened again. On the EC2 t2.micro, expect a
+longer window. `package_model` refuses a model that fails to load, so the broken case should only happen through
+corruption after validation.
+

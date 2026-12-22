@@ -36,6 +36,9 @@ jobs:
   retrain:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      decision: ${{ steps.retrain.outputs.decision }}
+      candidate_version: ${{ steps.retrain.outputs.candidate_version }}
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -67,6 +70,7 @@ jobs:
         run: uv sync --frozen --no-dev --group train
 
       - name: Retrain
+        id: retrain
         env:
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -79,6 +83,12 @@ jobs:
           if [ -n "${INPUT_MIN_NEW_TRIPS}" ]; then args+=(--min-new-trips "${INPUT_MIN_NEW_TRIPS}"); fi
           if [ -n "${INPUT_MIN_IMPROVEMENT}" ]; then args+=(--min-improvement "${INPUT_MIN_IMPROVEMENT}"); fi
           uv run --no-sync python -m src.pipelines.retrain "${args[@]}"
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          summary = json.load(open("build/retrain/retrain_summary.json", encoding="utf-8"))
+          print(f"decision={summary['decision']}")
+          print(f"candidate_version={summary.get('candidate_version') or ''}")
+          EOF
 
       - name: Upload retrain outputs
         if: always()
@@ -111,3 +121,12 @@ jobs:
           )
           urllib.request.urlopen(request, timeout=10)
           EOF
+
+  # Only a registered promotion is deployed (a dry run registers nothing, so it has no candidate_version).
+  deploy-model:
+    needs: retrain
+    if: needs.retrain.outputs.decision == 'promoted' && needs.retrain.outputs.candidate_version != ''
+    uses: ./.github/workflows/deploy-model.yml
+    with:
+      version: ${{ needs.retrain.outputs.candidate_version }}
+    secrets: inherit
