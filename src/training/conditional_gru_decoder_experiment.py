@@ -22,11 +22,12 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from src.model.conditional_gru_decoder import ConditionalGRUCourseDecoder, ConditionalGRUDecoderConfig
+from src.preprocess.config import AREA_PROCESSED_DIR
 from src.training.tiny_gru_experiment import metric_at_k
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = ROOT / "data" / "processed"
+DATA_DIR = AREA_PROCESSED_DIR
 DEFAULT_ARTIFACT_DIR = ROOT / "artifacts" / "conditional_gru_decoder_experiment"
 
 PAD_TOKEN = "<PAD>"

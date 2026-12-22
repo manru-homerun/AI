@@ -1,0 +1,132 @@
+name: Retrain
+
+# The backend uploads incoming/trips_YYYYMMDD.csv and trip_items_YYYYMMDD.csv for day D at 02:00 KST on D+1.
+# Running Monday 03:00 KST (Sunday 18:00 UTC) picks up the full week through Sunday.
+on:
+  schedule:
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Train even with too few new service trips"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Train and compare, but write nothing to MLflow"
+        type: boolean
+        default: false
+      min_new_trips:
+        description: "Override RETRAIN_MIN_NEW_TRIPS (blank = repository variable or 100)"
+        type: string
+        default: ""
+      min_improvement:
+        description: "Override RETRAIN_MIN_IMPROVEMENT on masked_mrr@4 (blank = repository variable or 0.0)"
+        type: string
+        default: ""
+
+# One writer at a time: the MLflow store is a single SQLite file in S3.
+concurrency:
+  group: retrain
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      decision: ${{ steps.retrain.outputs.decision }}
+      candidate_version: ${{ steps.retrain.outputs.candidate_version }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ap-northeast-2
+      AWS_DEFAULT_REGION: ap-northeast-2
+      S3_BUCKET_NAME: ${{ vars.S3_BUCKET_NAME || 'yadan-ai-bucket' }}
+      S3_AIHUB_PREFIX: datasets/aihub/final/
+      S3_INCOMING_PREFIX: incoming/
+      S3_MLFLOW_PREFIX: mlflow/
+      MLFLOW_TRACKING_URI: sqlite:///mlruns/mlflow.db
+      MLFLOW_ARTIFACT_LOCATION: s3://${{ vars.S3_BUCKET_NAME || 'yadan-ai-bucket' }}/mlflow/artifacts
+      MLFLOW_EXPERIMENT_NAME: shared-next-poi-gru
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+      RETRAIN_MIN_NEW_TRIPS: ${{ vars.RETRAIN_MIN_NEW_TRIPS || '100' }}
+      RETRAIN_MIN_IMPROVEMENT: ${{ vars.RETRAIN_MIN_IMPROVEMENT || '0.0' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.21"
+          enable-cache: true
+
+      # The train group pulls torch from the PyTorch CPU index on Linux (see [tool.uv.sources]).
+      - name: Install training dependencies
+        run: uv sync --frozen --no-dev --group train
+
+      - name: Retrain
+        id: retrain
+        env:
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_MIN_NEW_TRIPS: ${{ inputs.min_new_trips }}
+          INPUT_MIN_IMPROVEMENT: ${{ inputs.min_improvement }}
+        run: |
+          args=()
+          if [ "${INPUT_FORCE}" = "true" ]; then args+=(--force); fi
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
+          if [ -n "${INPUT_MIN_NEW_TRIPS}" ]; then args+=(--min-new-trips "${INPUT_MIN_NEW_TRIPS}"); fi
+          if [ -n "${INPUT_MIN_IMPROVEMENT}" ]; then args+=(--min-improvement "${INPUT_MIN_IMPROVEMENT}"); fi
+          uv run --no-sync python -m src.pipelines.retrain "${args[@]}"
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          summary = json.load(open("build/retrain/retrain_summary.json", encoding="utf-8"))
+          print(f"decision={summary['decision']}")
+          print(f"candidate_version={summary.get('candidate_version') or ''}")
+          EOF
+
+      - name: Upload retrain outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrain-${{ github.run_id }}
+          path: |
+            build/retrain/retrain_summary.json
+            build/retrain/merged/manifest.json
+            build/retrain/merged/rejected_service_trips.csv
+            build/retrain/artifacts/*/metrics.json
+            build/retrain/artifacts/*/split_assignments.csv
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # The pipeline reports its own outcome; this covers crashes, install failures, and timeouts.
+      - name: Notify failure
+        if: failure() && env.DISCORD_WEBHOOK_URL != ''
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, urllib.request
+          content = f"**[재학습] 실패 ❌**\n\n**사유:** workflow가 비정상 종료되었습니다.\n**실행 로그:** {os.environ['RUN_URL']}"
+          request = urllib.request.Request(
+              os.environ["DISCORD_WEBHOOK_URL"],
+              data=json.dumps({"content": content}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "travel-ai-retrain/1.0"},
+              method="POST",
+          )
+          urllib.request.urlopen(request, timeout=10)
+          EOF
+
+  # Only a registered promotion is deployed (a dry run registers nothing, so it has no candidate_version).
+  deploy-model:
+    needs: retrain
+    if: needs.retrain.outputs.decision == 'promoted' && needs.retrain.outputs.candidate_version != ''
+    uses: ./.github/workflows/deploy-model.yml
+    with:
+      version: ${{ needs.retrain.outputs.candidate_version }}
+    secrets: inherit

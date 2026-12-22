@@ -1,7 +1,32 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RAW_ROOT = ROOT / "data" / "raw"
+PROCESSED_ROOT = ROOT / "data" / "processed"
+# AI Hub travel-log outputs matched to TourAPI content IDs (total_input.csv, total_travel_seq*.csv, caches).
+AREA_PROCESSED_DIR = PROCESSED_ROOT / "prev_yes_area"
+# Training set of the shared next-POI GRU (final_traveler_features.csv, final_travel_features.csv, ...).
+FINAL_DATA_DIR = PROCESSED_ROOT / "final"
+# Backend exports of completed service travels (trips_YYYYMMDD.csv, trip_items_YYYYMMDD.csv).
+SERVICE_RAW_DIR = RAW_ROOT / "service"
+# FINAL_DATA_DIR plus validated service travels, in the same layout.
+MERGED_DATA_DIR = PROCESSED_ROOT / "merged"
+FINAL_TRAVELER_FILENAME = "final_traveler_features.csv"
+FINAL_TRAVEL_FILENAME = "final_travel_features.csv"
+FINAL_SEQUENCE_FILENAME = "final_travel_sequence.csv"
+MANIFEST_FILENAME = "manifest.json"
+
 REGIONS = ("central", "east", "west")
 ZIP_NAMES = ("TL_csv.zip", "VL_csv.zip")
+SPLIT_DIR_TO_SOURCE_SPLIT = {"Training": "TL", "Validation": "VL"}
+AIHUB_SOURCE = "aihub"
+SERVICE_SOURCE = "service"
+SOURCE_LABELS_FILENAME = "travel_sources.csv"
+SOURCE_LABEL_COLUMNS = ["travel_id", "source", "source_split"]
+# Merged datasets also carry the split keys of service travels.
+MERGED_SOURCE_LABEL_COLUMNS = [*SOURCE_LABEL_COLUMNS, "user_id", "completed_at"]
 TOURAPI_BASE_URL = "https://apis.data.go.kr/B551011/KorService2/searchKeyword2"
 TOURAPI_LOCATION_BASE_URL = "https://apis.data.go.kr/B551011/KorService2/locationBasedList2"
 TOURAPI_LOCATION_RADIUS = 500

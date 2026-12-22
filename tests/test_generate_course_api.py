@@ -467,6 +467,7 @@ def test_health_and_ready_report_degraded_with_503_when_runtimes_are_missing(mon
             "shared_gru_loaded": False,
             "tiny_gru_loaded": False,
             "course_decoder_loaded": False,
+            "model_version": None,
         }
         assert "sensitive" not in response.text
         assert "/tmp" not in response.text

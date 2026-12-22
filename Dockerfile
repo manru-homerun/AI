@@ -3,7 +3,7 @@ FROM python:3.9-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    SHARED_GRU_ARTIFACT_DIR=/app/artifacts/shared_next_poi_gru_experiment/shared-next-poi-gru-v1
+    SHARED_GRU_ARTIFACT_DIR=/app/models/current
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ RUN python -m pip install --upgrade pip \
     && python -m pip install -r requirements-production.txt
 
 COPY src ./src
-COPY artifacts/shared_next_poi_gru_experiment ./artifacts/shared_next_poi_gru_experiment
+# The model is not baked in: compose mounts the host model folder at /app/models (see scripts/ec2/model_release.sh).
 
 EXPOSE 8000
 

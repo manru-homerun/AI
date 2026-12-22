@@ -21,10 +21,11 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from src.model.gru_content import GRUContentConfig, GRUContentRecommender
+from src.preprocess.config import AREA_PROCESSED_DIR
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = ROOT / "data" / "processed"
+DATA_DIR = AREA_PROCESSED_DIR
 DEFAULT_ARTIFACT_DIR = ROOT / "artifacts" / "tiny_gru_onnx_experiment"
 
 PAD_TOKEN = "<PAD>"

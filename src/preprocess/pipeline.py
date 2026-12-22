@@ -8,7 +8,7 @@ import pandas as pd
 
 from .config import TOURAPI_TARGET_CONFIGS, TRAVEL_SEQ_COLUMNS
 from .input_features import build_input
-from .io import load_all_tables, read_env_keys, save_outputs
+from .io import build_source_labels, load_all_tables, read_env_keys, save_outputs
 from .matching import best_tourapi_match
 from .sequences import build_travel_seq
 from .targeting import load_private_place_patterns, mark_tourapi_scope
@@ -250,5 +250,7 @@ def process_total(options: PipelineOptions | Any) -> tuple[pd.DataFrame, pd.Data
     )
 
     validate_outputs(input_df, travel_seq)
-    save_outputs(input_df, travel_seq, options.output_root)
+    source_labels = build_source_labels(travel)
+    source_labels = source_labels[source_labels["travel_id"].isin(set(input_df["trip_id"]))]
+    save_outputs(input_df, travel_seq, options.output_root, source_labels=source_labels)
     return input_df, travel_seq

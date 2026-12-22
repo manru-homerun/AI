@@ -16,7 +16,6 @@ jobs:
     env:
       EC2_APP_DIR: ${{ secrets.EC2_APP_DIR || '/opt/travel-ai' }}
       HEALTHCHECK_URL: https://${{ secrets.EC2_HOST }}/ready
-      SHARED_GRU_ARTIFACT_DIR: /app/artifacts/shared_next_poi_gru_experiment/shared-next-poi-gru-v1
       LOG_LEVEL: INFO
       QA_TRACE_LOG: true
       SERVICE_NAME: travel-ai
@@ -64,7 +63,6 @@ jobs:
           REMOTE_EC2_APP_DIR: ${{ env.EC2_APP_DIR }}
           REMOTE_GITHUB_SHA: ${{ github.sha }}
           REMOTE_HEALTHCHECK_URL: ${{ env.HEALTHCHECK_URL }}
-          REMOTE_SHARED_GRU_ARTIFACT_DIR: ${{ env.SHARED_GRU_ARTIFACT_DIR }}
           REMOTE_LOG_LEVEL: ${{ env.LOG_LEVEL }}
           REMOTE_QA_TRACE_LOG: ${{ env.QA_TRACE_LOG }}
           REMOTE_SERVICE_NAME: ${{ env.SERVICE_NAME }}
@@ -74,12 +72,15 @@ jobs:
           REMOTE_GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
         run: |
           ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" \
-            "EC2_APP_DIR='${REMOTE_EC2_APP_DIR}' GITHUB_SHA='${REMOTE_GITHUB_SHA}' HEALTHCHECK_URL='${REMOTE_HEALTHCHECK_URL}' SHARED_GRU_ARTIFACT_DIR='${REMOTE_SHARED_GRU_ARTIFACT_DIR}' LOG_LEVEL='${REMOTE_LOG_LEVEL}' QA_TRACE_LOG='${REMOTE_QA_TRACE_LOG}' SERVICE_NAME='${REMOTE_SERVICE_NAME}' CENTRAL_TOURISM_BASE_YM='${REMOTE_CENTRAL_TOURISM_BASE_YM}' CENTRAL_TOURISM_API_URL='${REMOTE_CENTRAL_TOURISM_API_URL}' DATA_OPENAPI_KEY='${REMOTE_DATA_OPENAPI_KEY}' GRAFANA_ADMIN_PASSWORD='${REMOTE_GRAFANA_ADMIN_PASSWORD}' bash -s" <<'EOF'
+            "EC2_APP_DIR='${REMOTE_EC2_APP_DIR}' GITHUB_SHA='${REMOTE_GITHUB_SHA}' HEALTHCHECK_URL='${REMOTE_HEALTHCHECK_URL}' LOG_LEVEL='${REMOTE_LOG_LEVEL}' QA_TRACE_LOG='${REMOTE_QA_TRACE_LOG}' SERVICE_NAME='${REMOTE_SERVICE_NAME}' CENTRAL_TOURISM_BASE_YM='${REMOTE_CENTRAL_TOURISM_BASE_YM}' CENTRAL_TOURISM_API_URL='${REMOTE_CENTRAL_TOURISM_API_URL}' DATA_OPENAPI_KEY='${REMOTE_DATA_OPENAPI_KEY}' GRAFANA_ADMIN_PASSWORD='${REMOTE_GRAFANA_ADMIN_PASSWORD}' bash -s" <<'EOF'
           set -euo pipefail
 
           APP_DIR="${EC2_APP_DIR}"
           RELEASE_DIR="${APP_DIR}/releases/${GITHUB_SHA}"
           COMPOSE_PROJECT_NAME="travel-ai"
+          # The model lives outside releases (see scripts/ec2/model_release.sh). SHARED_GRU_ARTIFACT_DIR is not
+          # passed, so each release's compose default applies, also on rollback to a release with a baked-in model.
+          export MODEL_ROOT="${APP_DIR}/models"
           PREVIOUS_TARGET=""
           FAILED_STAGE="initialization"
 
@@ -277,6 +278,14 @@ jobs:
           tar -xzf "${RELEASE_DIR}/source.tar.gz" -C "${RELEASE_DIR}"
           rm "${RELEASE_DIR}/source.tar.gz"
           printf '%s\n' "${GITHUB_SHA}" > "${RELEASE_DIR}/REVISION"
+
+          # First release with the mounted model folder: seed it with v1 so ai-api starts with the same model.
+          FAILED_STAGE="model bootstrap"
+          if ! sh "${RELEASE_DIR}/scripts/ec2/model_release.sh" bootstrap \
+            "${RELEASE_DIR}/artifacts/shared_next_poi_gru_experiment/shared-next-poi-gru-v1" bootstrap-shared-next-poi-gru-v1; then
+            echo "model bootstrap failed; the running release is unchanged"
+            exit 1
+          fi
 
           FAILED_STAGE="current symlink update"
           ln -sfn "${RELEASE_DIR}" "${APP_DIR}/current"

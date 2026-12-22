@@ -1,0 +1,7 @@
+{
+  "model_version": "shared-next-poi-gru-v1-repro",
+  "vocab_version": "content-vocab-5090c66ed2a6",
+  "created_by": "src.training.shared_next_poi_gru",
+  "split_strategy": "random",
+  "seed": 42
+}

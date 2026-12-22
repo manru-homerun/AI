@@ -28,16 +28,15 @@ def load_model(checkpoint_path: Path) -> tuple[GRUContentRecommender, dict]:
     return model, checkpoint
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Export shared Next-POI GRU checkpoint to ONNX.")
-    parser.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
-    parser.add_argument("--checkpoint-name", default="best_shared_next_poi_gru.pt")
-    parser.add_argument("--output-name", default="model.onnx")
-    parser.add_argument("--opset", type=int, default=17)
-    args = parser.parse_args()
-
-    artifact_dir = args.artifact_dir.resolve()
-    model, checkpoint = load_model(artifact_dir / args.checkpoint_name)
+def export_onnx(
+    artifact_dir: Path,
+    checkpoint_name: str = "best_shared_next_poi_gru.pt",
+    output_name: str = "model.onnx",
+    opset: int = 17,
+) -> dict:
+    """Export the checkpoint to ONNX and write train_config.json / onnx_export.json for the runtime."""
+    artifact_dir = artifact_dir.resolve()
+    model, checkpoint = load_model(artifact_dir / checkpoint_name)
     user_features = torch.zeros((1, int(checkpoint["user_feature_dim"])), dtype=torch.float32)
     max_sequence_len = int(checkpoint["max_sequence_len"])
     bos_token_id = int(checkpoint["bos_token_id"])
@@ -45,7 +44,7 @@ def main() -> None:
     sequences = torch.full((1, sequence_length), bos_token_id, dtype=torch.long)
     lengths = torch.tensor([sequence_length], dtype=torch.long)
 
-    output_path = artifact_dir / args.output_name
+    output_path = artifact_dir / output_name
     torch.onnx.export(
         model,
         (user_features, sequences, lengths),
@@ -58,7 +57,7 @@ def main() -> None:
             "lengths": {0: "batch"},
             "logits": {0: "batch"},
         },
-        opset_version=args.opset,
+        opset_version=opset,
     )
 
     try:
@@ -103,15 +102,26 @@ def main() -> None:
         json.dump(train_config, fp, ensure_ascii=False, indent=2)
 
     metadata = {
-        "onnx_path": str(output_path.relative_to(ROOT)),
+        "onnx_path": str(output_path.relative_to(ROOT) if output_path.is_relative_to(ROOT) else output_path),
         "onnx_bytes": output_path.stat().st_size,
-        "checkpoint": args.checkpoint_name,
-        "opset": args.opset,
+        "checkpoint": checkpoint_name,
+        "opset": opset,
         "torch_onnx_max_abs_diff": max_abs_diff,
         "onnx_output_shape": output_shape,
     }
     with open(artifact_dir / "onnx_export.json", "w", encoding="utf-8") as fp:
         json.dump(metadata, fp, ensure_ascii=False, indent=2)
+    return metadata
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Export shared Next-POI GRU checkpoint to ONNX.")
+    parser.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
+    parser.add_argument("--checkpoint-name", default="best_shared_next_poi_gru.pt")
+    parser.add_argument("--output-name", default="model.onnx")
+    parser.add_argument("--opset", type=int, default=17)
+    args = parser.parse_args()
+    metadata = export_onnx(args.artifact_dir, args.checkpoint_name, args.output_name, args.opset)
     print(json.dumps(metadata, ensure_ascii=False))
 
 

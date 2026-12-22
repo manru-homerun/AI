@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Final
 
 from fastapi import Request
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from starlette.routing import BaseRoute
 
 
@@ -25,6 +25,20 @@ http_request_duration_seconds = Histogram(
     labelnames=("method", "endpoint", "status_code"),
     registry=registry,
 )
+
+# Joined onto the HTTP metrics in Grafana (group_left), so they need no model_version label of their own.
+model_info = Gauge(
+    "api_model_info",
+    "Model version served by the shared next-POI runtime (value is always 1).",
+    labelnames=("model_version",),
+    registry=registry,
+)
+
+
+def set_model_info(model_version: str | None) -> None:
+    model_info.clear()
+    if model_version:
+        model_info.labels(model_version=model_version).set(1)
 
 
 def route_template(request: Request) -> str:
