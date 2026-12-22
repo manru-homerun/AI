@@ -13,6 +13,7 @@ Output (<output-dir>, the layout of data/processed/final plus service columns):
 
 A travel with any invalid field is rejected as a whole and listed in rejected_service_trips.csv; the
 rest of the batch is still merged. A tripId sent again replaces the earlier copy (latest completedAt wins).
+completedAt is optional: without it a travel is dated by its batch (YYYYMMDD, the day it was completed).
 """
 
 from __future__ import annotations
@@ -51,7 +52,6 @@ MAX_PREFERRED_AREAS = 3
 TRIP_COLUMNS = [
     "tripId",
     "userId",
-    "completedAt",
     "areaCode",
     "travelDuration",
     "travelPersona",
@@ -60,11 +60,12 @@ TRIP_COLUMNS = [
     "travelerStyle",
     "preferredArea",
     "residenceArea",
-    "hasChild",
-    "hasElderly",
-    "hasDisabled",
     "companionCount",
 ]
+# Not model inputs, so a batch without them is still merged (noted in the manifest). completedAt only orders
+# resent copies and the time-based test holdout; the batch date stands in for it.
+FLAG_COLUMNS = ["hasChild", "hasElderly", "hasDisabled"]
+OPTIONAL_TRIP_COLUMNS = ["completedAt", *FLAG_COLUMNS]
 ITEM_COLUMNS = ["tripId", "dayIndex", "visitOrder", "contentId", "itemSource"]
 OPTIONAL_ITEM_COLUMNS = ["title"]
 ITEM_SOURCES = {"ai_course", "ai_suggestion", "user_added", "unknown"}
@@ -86,6 +87,7 @@ class ServiceBatches:
     trips: pd.DataFrame
     items: pd.DataFrame
     files: list[Path]
+    missing_optional_columns: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -135,6 +137,7 @@ def read_service_batches(service_dir: Path) -> ServiceBatches:
     if not trip_paths:
         raise ServiceDataError(f"No trips_*.csv files found in {service_dir}")
     trips, items, files = [], [], []
+    missing_optional: dict[str, list[str]] = {}
     for trip_path in trip_paths:
         batch = trip_path.stem[len("trips_") :]
         item_path = trip_path.with_name(f"trip_items_{batch}.csv")
@@ -142,16 +145,21 @@ def read_service_batches(service_dir: Path) -> ServiceBatches:
             raise ServiceDataError(f"{trip_path.name} has no matching {item_path.name}")
         trip_frame = _read_batch_csv(trip_path, TRIP_COLUMNS)
         item_frame = _read_batch_csv(item_path, ITEM_COLUMNS)
+        absent = [column for column in OPTIONAL_TRIP_COLUMNS if column not in trip_frame.columns]
+        if absent:
+            missing_optional[trip_path.name] = absent
+        for column in absent:
+            trip_frame[column] = ""
         for column in OPTIONAL_ITEM_COLUMNS:
             if column not in item_frame.columns:
                 item_frame[column] = ""
         trip_frame["batch"] = batch
         trip_frame["row_number"] = range(len(trip_frame))
         item_frame["batch"] = batch
-        trips.append(trip_frame[[*TRIP_COLUMNS, "batch", "row_number"]])
+        trips.append(trip_frame[[*TRIP_COLUMNS, *OPTIONAL_TRIP_COLUMNS, "batch", "row_number"]])
         items.append(item_frame[[*ITEM_COLUMNS, *OPTIONAL_ITEM_COLUMNS, "batch"]])
         files.extend([trip_path, item_path])
-    return ServiceBatches(pd.concat(trips, ignore_index=True), pd.concat(items, ignore_index=True), files)
+    return ServiceBatches(pd.concat(trips, ignore_index=True), pd.concat(items, ignore_index=True), files, missing_optional)
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +182,23 @@ def parse_completed_at(value: Any) -> pd.Timestamp | None:
     return timestamp.tz_convert(SERVICE_TIMEZONE)
 
 
+def batch_date(batch: str) -> pd.Timestamp | None:
+    """Midnight KST of a YYYYMMDD batch name, or None for other names."""
+    if not re.fullmatch(r"\d{8}", batch):
+        return None
+    try:
+        return pd.Timestamp(f"{batch[:4]}-{batch[4:6]}-{batch[6:]}").tz_localize(SERVICE_TIMEZONE)
+    except ValueError:
+        return None
+
+
+def resolve_completed_at(value: Any, batch: str) -> tuple[pd.Timestamp | None, bool]:
+    """Returns (timestamp, from_batch). An empty completedAt falls back to the batch date."""
+    if _text(value):
+        return parse_completed_at(value), False
+    return batch_date(batch), True
+
+
 def parse_preferred_area(value: Any) -> tuple[list[str] | None, bool]:
     """Returns (codes, truncated). Like the API, keeps the first three codes."""
     codes = [part for part in re.split(r"[;,\s]+", _text(value)) if part]
@@ -192,10 +217,13 @@ def validate_trip_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     if not normalized["userId"]:
         reasons.append("userId: empty")
 
-    completed_at = parse_completed_at(row["completedAt"])
+    completed_at, from_batch = resolve_completed_at(row["completedAt"], str(row.get("batch", "")))
     if completed_at is None:
-        reasons.append("completedAt: not an ISO 8601 datetime")
+        reasons.append(
+            "completedAt: empty and the batch name is not YYYYMMDD" if from_batch else "completedAt: not an ISO 8601 datetime"
+        )
     normalized["completedAt"] = completed_at
+    normalized["completedAtFromBatch"] = from_batch
 
     area_code = _text(row["areaCode"])
     if area_code not in SERVICE_AREA_CODE_TO_NAME:
@@ -238,11 +266,12 @@ def validate_trip_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         reasons.append("residenceArea: must be a 2- or 5-digit code")
     normalized["residenceArea"] = residence
 
-    for column in ["hasChild", "hasElderly", "hasDisabled"]:
-        flag = BOOLEAN_VALUES.get(_text(row[column]).lower())
-        if flag is None:
+    for column in FLAG_COLUMNS:
+        text = _text(row[column]).lower()
+        flag = BOOLEAN_VALUES.get(text)
+        if text and flag is None:
             reasons.append(f"{column}: must be 0 or 1")
-        normalized[column] = flag
+        normalized[column] = flag if flag is not None else pd.NA
 
     companions = _small_int(row["companionCount"])
     if companions is None:
@@ -284,7 +313,7 @@ def validate_trip_items(items: pd.DataFrame, travel_duration: int | None) -> tup
 
 def latest_trip_rows(trips: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     """Keep one row per tripId: latest completedAt, then later batch, then later row."""
-    ordered = trips.assign(_completed=trips["completedAt"].map(parse_completed_at))
+    ordered = trips.assign(_completed=[resolve_completed_at(value, batch)[0] for value, batch in zip(trips["completedAt"], trips["batch"])])
     ordered["_sortable"] = ordered["_completed"].map(lambda ts: ts.value if ts is not None else -1)
     ordered = ordered.sort_values(["tripId", "_sortable", "batch", "row_number"], kind="mergesort")
     latest = ordered.drop_duplicates("tripId", keep="last").drop(columns=["_completed", "_sortable"])
@@ -303,6 +332,7 @@ def build_service_travels(batches: ServiceBatches) -> ServiceTravels:
 
     traveler_rows, travel_rows, sequence_rows, source_rows, rejected_rows = [], [], [], [], []
     truncated_preferred = 0
+    dated_by_batch = 0
     item_source_counts: dict[str, int] = {}
     for row in latest.to_dict("records"):
         trip, reasons = validate_trip_row(row)
@@ -315,6 +345,7 @@ def build_service_travels(batches: ServiceBatches) -> ServiceTravels:
 
         travel_id = SERVICE_ID_PREFIX + trip["tripId"]
         truncated_preferred += int(trip["preferredAreaTruncated"])
+        dated_by_batch += int(trip["completedAtFromBatch"])
         traveler_rows.append(
             {
                 "traveler_id": travel_id,  # service preferences are recorded per travel
@@ -379,7 +410,9 @@ def build_service_travels(batches: ServiceBatches) -> ServiceTravels:
         "orphan_item_rows": orphan_items,
         "stale_item_rows": int(sum(key not in kept_keys for key in item_keys)) - orphan_items,
         "preferred_area_truncated": truncated_preferred,
+        "completed_at_from_batch_date": dated_by_batch,
         "item_source_counts": dict(sorted(item_source_counts.items())),
+        "missing_optional_columns": batches.missing_optional_columns,
     }
     return ServiceTravels(
         traveler=pd.DataFrame(traveler_rows, columns=TRAVELER_COLUMNS),

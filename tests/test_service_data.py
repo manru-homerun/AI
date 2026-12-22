@@ -17,7 +17,7 @@ from src.preprocess.config import (
 from src.preprocess.personas import map_raw_theme_to_persona, parse_service_persona
 
 
-TRIP_HEADER = ",".join(service_data.TRIP_COLUMNS)
+TRIP_HEADER = "tripId,userId,completedAt,areaCode,travelDuration,travelPersona,ageGroup,gender,travelerStyle,preferredArea,residenceArea,hasChild,hasElderly,hasDisabled,companionCount"
 ITEM_HEADER = "tripId,dayIndex,visitOrder,contentId,title,itemSource"
 VALID_TRIP = "trp_1,u_a,2026-10-01T14:32:10+09:00,41110,1,3,30,남,4,41110;11000,11000,0,0,0,1"
 VALID_ITEMS = [
@@ -173,9 +173,45 @@ def test_item_rules_reject_the_travel(dirs: dict[str, Path], items: list[str], r
     assert reason in read_out(dirs, service_data.REJECTED_FILENAME).loc[0, "reasons"]
 
 
+def test_batch_without_optional_flag_columns_is_merged(dirs: dict[str, Path]) -> None:
+    # The backend's first real batch omitted hasChild/hasElderly/hasDisabled; they are not model inputs.
+    columns = [column for column in TRIP_HEADER.split(",") if column not in service_data.FLAG_COLUMNS]
+    values = dict(zip(TRIP_HEADER.split(","), VALID_TRIP.split(",")))
+    dirs["service"].mkdir(parents=True)
+    trips = [",".join(columns), ",".join(values[column] for column in columns)]
+    (dirs["service"] / "trips_20261001.csv").write_text("\n".join(trips) + "\n", encoding="utf-8-sig")
+    (dirs["service"] / "trip_items_20261001.csv").write_text("\n".join([ITEM_HEADER, *VALID_ITEMS]) + "\n", encoding="utf-8-sig")
+    manifest = build(dirs)
+    assert manifest["service"]["accepted_trips"] == 1
+    assert manifest["service"]["missing_optional_columns"] == {"trips_20261001.csv": ["hasChild", "hasElderly", "hasDisabled"]}
+    travel = read_out(dirs, FINAL_TRAVEL_FILENAME).set_index("travel_id")
+    assert travel.loc["svc_trp_1", ["has_child", "has_elderly", "has_disabled"]].isna().all()
+
+
 def test_items_without_a_trip_are_counted_as_orphans(dirs: dict[str, Path]) -> None:
     write_batch(dirs["service"], "20261001", [VALID_TRIP], [*VALID_ITEMS, "trp_missing,1,1,126508,경복궁,ai_course"])
     assert build(dirs)["service"]["orphan_item_rows"] == 1
+
+
+def test_completed_at_falls_back_to_the_batch_date(dirs: dict[str, Path]) -> None:
+    # completedAt is not a model input; without it the batch date (day of completion) orders travels.
+    columns = [column for column in TRIP_HEADER.split(",") if column != "completedAt"]
+    values = dict(zip(TRIP_HEADER.split(","), VALID_TRIP.split(",")))
+    dirs["service"].mkdir(parents=True)
+    trips = [",".join(columns), ",".join(values[column] for column in columns)]
+    (dirs["service"] / "trips_20261001.csv").write_text("\n".join(trips) + "\n", encoding="utf-8-sig")
+    (dirs["service"] / "trip_items_20261001.csv").write_text("\n".join([ITEM_HEADER, *VALID_ITEMS]) + "\n", encoding="utf-8-sig")
+    resent = VALID_TRIP.replace("2026-10-01T14:32:10+09:00", "").replace("41110;11000", "28000")
+    write_batch(dirs["service"], "20261002", [resent], VALID_ITEMS)
+    manifest = build(dirs)
+
+    assert manifest["service"]["missing_optional_columns"] == {"trips_20261001.csv": ["completedAt"]}
+    assert manifest["service"]["completed_at_from_batch_date"] == 1
+    assert manifest["service"]["superseded_trip_rows"] == 1
+    traveler = read_out(dirs, FINAL_TRAVELER_FILENAME).set_index("traveler_id")
+    assert traveler.loc["svc_trp_1", "travel_like_code"] == "28000"  # the later batch wins
+    sources = read_out(dirs, SOURCE_LABELS_FILENAME).set_index("travel_id")
+    assert sources.loc["svc_trp_1", "completed_at"] == "2026-10-02T00:00:00+09:00"
 
 
 def test_naive_completed_at_is_read_as_kst(dirs: dict[str, Path]) -> None:

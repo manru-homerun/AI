@@ -329,8 +329,9 @@ def _official_split(
         if service["completed_at"].isna().any():
             raise ValueError("Service travels need a parseable completed_at for the time-based holdout")
         n_holdout = max(1, int(round(len(service) * service_holdout_fraction)))
-        cutoff = service.sort_values(["completed_at", "travel_id"])["completed_at"].iloc[-n_holdout]
-        holdout = service.loc[service["completed_at"] >= cutoff]
+        # Take exactly n_holdout travels; travel_id breaks ties so equal timestamps cannot pull a whole day into test.
+        holdout = service.sort_values(["completed_at", "travel_id"], kind="mergesort").tail(n_holdout)
+        cutoff = holdout["completed_at"].min()
         test_ids |= set(holdout["travel_id"])
         # Older travels of held-out users would leak the user into training, so they are dropped.
         holdout_users = set(holdout["user_key"])

@@ -7,3 +7,4 @@ data/raw/*
 *.pyc
 Agents.md
 mlruns/
+build/

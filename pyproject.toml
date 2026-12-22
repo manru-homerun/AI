@@ -14,19 +14,23 @@ dependencies = [
 ]
 
 [dependency-groups]
+# Retraining only (GitHub Actions): `uv sync --no-dev --group train`.
+train = [
+    "boto3==1.42.97",
+    "mlflow==3.1.4",
+    "onnx==1.17.0",
+    "torch==2.5.1",
+]
 dev = [
+    { include-group = "train" },
     "catboost==1.2.8",
     "ipykernel==6.31.0",
     "httpx==0.28.1",
     "jupyter==1.1.1",
     "matplotlib==3.9.4",
     "nbconvert==7.17.1",
-    "onnx==1.17.0",
     "pytest==8.3.5",
     "seaborn==0.13.2",
-    "torch==2.5.1",
-    "mlflow==3.1.4",
-    "boto3==1.42.97",
 ]
 
 [tool.uv]
@@ -34,3 +38,13 @@ package = false
 # greenlet (via SQLAlchemy, MLflow's SQLite store) 3.2.5 ships no cp39 Windows wheel.
 constraint-dependencies = ["greenlet<3.2"]
 
+
+# PyPI's Linux torch wheel bundles CUDA (~2 GB); CI trains on CPU, so Linux pulls the CPU build.
+# Windows and macOS PyPI wheels are already CPU-only.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

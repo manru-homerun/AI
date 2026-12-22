@@ -163,8 +163,8 @@ class S3DbSync:
 
 
 @contextmanager
-def tracking_session(settings: MlflowSettings, s3_client: Any | None = None) -> Iterator[Any]:
-    """Yield an MlflowClient bound to the synced SQLite store."""
+def tracking_session(settings: MlflowSettings, s3_client: Any | None = None, read_only: bool = False) -> Iterator[Any]:
+    """Yield an MlflowClient bound to the synced SQLite store. read_only sessions never upload the db."""
     import mlflow
     from mlflow.tracking import MlflowClient
 
@@ -179,7 +179,7 @@ def tracking_session(settings: MlflowSettings, s3_client: Any | None = None) -> 
         yield client
     finally:
         # Push even after a failure: the db then records the run as FAILED instead of losing it.
-        if sync:
+        if sync and not read_only:
             sync.push(etag)
 
 

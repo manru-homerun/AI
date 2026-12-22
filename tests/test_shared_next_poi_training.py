@@ -78,6 +78,17 @@ def test_official_split_puts_vl_and_latest_service_travels_in_test() -> None:
     assert report["user_overlap"] == {"train_valid": 0, "train_test": 0, "valid_test": 0}
 
 
+def test_service_holdout_keeps_its_fraction_when_timestamps_tie() -> None:
+    # The backend's first batch stamped every travel with the same completedAt.
+    rows = [
+        {"travel_id": f"svc{idx:02d}", "user_id": f"u{idx}", "source": "service", "source_split": pd.NA, "completed_at": "2026-09-29T00:00:00+09:00"}
+        for idx in range(20)
+    ]
+    assignments, _ = training.split_travels(travel_frame([*rows, *aihub_rows("tl", 10, "TL"), *aihub_rows("vl", 2, "VL")]), "official", service_holdout_fraction=0.15)
+    held_out = assignments.loc[assignments["source"].eq("service") & assignments["split"].eq("test"), "travel_id"].tolist()
+    assert held_out == ["svc17", "svc18", "svc19"]
+
+
 def test_official_split_keeps_every_trip_of_a_user_in_one_split() -> None:
     rows = [
         {"travel_id": f"t{idx}", "user_id": f"u{idx // 3}", "source": "service", "source_split": pd.NA, "completed_at": f"2026-09-{idx % 28 + 1:02d}"}

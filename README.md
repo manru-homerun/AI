@@ -60,6 +60,21 @@ uv run python -m src.training.model_registry download --dst <dir>
 - Only one writer at a time: if `mlflow.db` changed in S3 during a session, the upload is refused, and the local copy is kept as `mlruns/mlflow.conflict-*.db`.
 - The IAM user needs `s3:ListBucket` on the bucket, plus `s3:GetObject` and `s3:PutObject` on the `mlflow/*` objects.
 
+Weekly retraining (`.github/workflows/retrain.yml`) runs every Monday at 03:00 KST and can also be started manually with `workflow_dispatch`. The backend uploads `incoming/trips_YYYYMMDD.csv` and `incoming/trip_items_YYYYMMDD.csv` for each day at 02:00 KST the next day, so a Monday run includes everything through Sunday. Run the same pipeline locally with:
+
+```bash
+uv run python -m src.pipelines.retrain --force --dry-run --no-notify
+```
+
+1. Download the AI Hub set (`datasets/aihub/final/`) and every batch under `incoming/`. Days in the past week with no batch, and batches missing one file of the pair, are reported as warnings. Keep every batch in `incoming/`, because each run merges all of them from scratch.
+2. Merge with `src.preprocess.service_data`. Skip the run when fewer than `RETRAIN_MIN_NEW_TRIPS` (default 100) service travels were added since the last retraining run, whether that run was promoted or held.
+3. Train with the official split (test = AI Hub VL + latest service travels).
+4. Score the candidate and the `champion` with the serving runtime on the same test rows. Test travels the champion trained or validated on (from its `split_assignments.csv`) are left out.
+5. Promote only if every serving gate passes, at least `--min-compare-samples` (default 100) samples remain, and the candidate beats the champion's `masked_mrr@4` by more than `RETRAIN_MIN_IMPROVEMENT` (default 0.0). Otherwise the candidate is still registered, but is held without the alias. `--require-beat-popularity` also holds candidates that do not beat the popularity baseline.
+6. Post the decision and key metrics to Discord (`DISCORD_WEBHOOK_URL`). A separate workflow step reports crashes.
+
+GitHub setup: add the secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `DISCORD_WEBHOOK_URL`. Optionally add the repository variables `S3_BUCKET_NAME`, `RETRAIN_MIN_NEW_TRIPS`, and `RETRAIN_MIN_IMPROVEMENT`. CI installs only the `train` dependency group (`uv sync --no-dev --group train`), with CPU-only torch on Linux.
+
 Re-export an existing checkpoint to ONNX:
 
 ```bash

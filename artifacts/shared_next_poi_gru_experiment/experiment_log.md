@@ -94,3 +94,11 @@ not only the previous model.
 
 `shared-next-poi-gru-v2` is a training-pipeline output, not a deployment candidate. Serving still points at
 `shared-next-poi-gru-v1`.
+
+## v1 split reconstruction (for champion comparisons)
+
+The notebook did not save v1's split, so `shared-next-poi-gru-v1/split_assignments.csv` is reconstructed:
+`split_travels(model_input, "random", seed=42)` on `data/processed/final`, the same call the notebook makes.
+It matches Run 1's split travel-for-travel, and its day-row counts per split (1,652 / 359 / 357) equal
+v1's recorded `split_sizes`. The retraining pipeline uses it to exclude test travels that v1 trained or
+validated on before comparing a candidate with v1.
