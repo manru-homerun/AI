@@ -114,6 +114,10 @@ real `scripts/ec2/model_release.sh deploy`. A client called `/recommend` through
 | v2 -> broken `model.onnx` | degraded seen on first answer, rolled back to v2, exit 1 | 58 x 502 over 10.5 s (two restarts) | 0 |
 | v2 -> package missing `poi_master.csv` | refused before the swap, exit 1 | 0 | 0 |
 
+A second run on the final commit (rebuilt image, fresh models volume) gave the same results with longer windows:
+10.9 s of 502s for the switch and 19.9 s for the broken deploy plus rollback. So expect about 7-11 s per switch
+and 10-20 s when a deploy is rolled back.
+
 The 502 window is exactly uvicorn's shutdown-to-"Uvicorn running" time (imports and model load). nginx got
 connection refused, not timeouts, so it recovered as soon as ai-api listened again. On the EC2 t2.micro, expect a
 longer window. `package_model` refuses a model that fails to load, so the broken case should only happen through
