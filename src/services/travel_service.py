@@ -26,12 +26,18 @@ from src.schemas.travel import (
     TravelGenerateRequest,
     TravelSpotSuggestionsRequest,
 )
-from src.services.accessibility import filter_recommendations_by_accessibility, requested_accessibility_features
+from src.services.accessibility import (
+    filter_content_ids_by_accessibility,
+    filter_recommendations_by_accessibility,
+    requested_accessibility_features,
+)
 
 
 logger = get_logger(__name__)
 DEFAULT_FALLBACK_AREA_CODE = "11000"
 DEFAULT_FALLBACK_TRIP_DAYS = 2
+# Accessible POIs looked up per open course slot, so the model still has a choice.
+ACCESSIBLE_CANDIDATES_PER_SLOT = 2
 
 
 def _log_context(
@@ -151,6 +157,11 @@ def invalid_course_input_fallback_response(
     trip_days = fallback_trip_days_from_value(payload.get("travelDuration"))
     desired_poi_count = trip_days * COURSE_POIS_PER_DAY
     forced_content_ids = valid_content_id_values(payload.get("contentIdList"))[:desired_poi_count]
+    required_features = requested_accessibility_features(
+        has_disabled=_is_true_flag(payload.get("hasDisabled")),
+        has_elderly=_is_true_flag(payload.get("hasElderly")),
+        has_child=_is_true_flag(payload.get("hasChild")),
+    )
     log_extra = {
         "event": "course_fallback",
         **_log_context(
@@ -166,7 +177,11 @@ def invalid_course_input_fallback_response(
         fallback_reason,
         extra=log_extra,
     )
-    return fallback_course_response_or_500(area_code, trip_days, forced_content_ids, log_extra)
+    return fallback_course_response_or_500(area_code, trip_days, forced_content_ids, log_extra, required_features)
+
+
+def _is_true_flag(value: Any) -> bool:
+    return str(value).strip().lower() in {"1", "true"}
 
 
 def invalid_recommend_input_fallback_response(
@@ -280,8 +295,19 @@ def fallback_course_response(
     area_code: str,
     trip_days: int,
     forced_content_ids: list[str] | None = None,
+    required_accessibility_features: set[str] | None = None,
+    log_extra: Mapping[str, Any] | None = None,
 ) -> GenerateCourseResponse:
-    content_ids, steps = build_fallback_course_payload(area_code, trip_days, forced_content_ids)
+    allowed_content_ids = None
+    if required_accessibility_features:
+        allowed_content_ids = filter_content_ids_by_accessibility(
+            fallback_content_ids_for_area(area_code),
+            required_accessibility_features,
+            log_extra=log_extra,
+            logger=logger,
+            failure_event="course_accessibility_filter_failure",
+        )
+    content_ids, steps = build_fallback_course_payload(area_code, trip_days, forced_content_ids, allowed_content_ids)
     return _course_response_from_payload(content_ids, steps)
 
 
@@ -346,9 +372,12 @@ def fallback_course_response_or_500(
     trip_days: int,
     forced_content_ids: list[str] | None = None,
     log_extra: Mapping[str, Any] | None = None,
+    required_accessibility_features: set[str] | None = None,
 ) -> GenerateCourseResponse:
     try:
-        return fallback_course_response(area_code, trip_days, forced_content_ids)
+        return fallback_course_response(
+            area_code, trip_days, forced_content_ids, required_accessibility_features, log_extra
+        )
     except Exception as exc:
         _raise_fallback_error("course", exc, log_extra)
 
@@ -409,6 +438,69 @@ def complete_area_limited_recommendations(
     return RecommendResponse(recommendations=recommendations[:top_k])
 
 
+def _log_required_pois_without_accessibility(
+    forced_content_ids: list[str],
+    required_features: set[str],
+    log_context: Mapping[str, Any],
+) -> None:
+    if not forced_content_ids:
+        return
+    accessible = set(
+        filter_content_ids_by_accessibility(
+            forced_content_ids,
+            required_features,
+            log_extra=log_context,
+            logger=logger,
+            failure_event="course_accessibility_filter_failure",
+        )
+    )
+    unmet = [content_id for content_id in forced_content_ids if content_id not in accessible]
+    if unmet:
+        logger.warning(
+            "contentIdList keeps POIs that do not meet the accessibility conditions",
+            extra={
+                **log_context,
+                "event": "course_accessibility_required_unmet",
+                "content_ids": unmet,
+                "required_features": sorted(required_features),
+            },
+        )
+
+
+def _accessible_course_content_ids(
+    runtime: Any,
+    area_code: str,
+    forced_content_ids: list[str],
+    desired_poi_count: int,
+    required_features: set[str],
+    log_context: Mapping[str, Any],
+) -> list[str]:
+    """Required POIs plus accessible model candidates, for runtime.generate's allowed_content_ids."""
+    open_slots = desired_poi_count - len(forced_content_ids)
+    forced = set(forced_content_ids)
+    candidates = [content_id for content_id in runtime.candidate_content_ids_for_area(area_code) if content_id not in forced]
+    accessible = filter_content_ids_by_accessibility(
+        candidates,
+        required_features,
+        max_results=open_slots * ACCESSIBLE_CANDIDATES_PER_SLOT,
+        log_extra=log_context,
+        logger=logger,
+        failure_event="course_accessibility_filter_failure",
+    )
+    if len(accessible) < open_slots:
+        logger.warning(
+            "not enough accessible POIs; filling the rest of the course without the conditions",
+            extra={
+                **log_context,
+                "event": "course_accessibility_shortage",
+                "required_features": sorted(required_features),
+                "open_slots": open_slots,
+                "accessible_count": len(accessible),
+            },
+        )
+    return [*forced_content_ids, *accessible]
+
+
 class TravelService:
     def __init__(self, settings: Settings = SETTINGS) -> None:
         self.settings = settings
@@ -439,6 +531,20 @@ class TravelService:
         except ValueError:
             return invalid_course_input_fallback_response(request)
 
+        required_features = requested_accessibility_features(
+            has_disabled=bool(request.hasDisabled),
+            has_elderly=bool(request.hasElderly),
+            has_child=bool(request.hasChild),
+        )
+        accessibility_log_context = _log_context(
+            endpoint="/generate-course",
+            area_code=request.areaCode,
+            trip_days=trip_days,
+            runtime="shared_next_poi_gru",
+        )
+        if required_features:
+            _log_required_pois_without_accessibility(forced_content_ids, required_features, accessibility_log_context)
+
         if runtime_state.SHARED_RUNTIME is None:
             log_extra = {
                 "event": "course_fallback",
@@ -467,15 +573,28 @@ class TravelService:
                 message="course runtime unavailable; using fallback course response",
                 context=alert_extra,
             )
-            return fallback_course_response_or_500(request.areaCode, trip_days, forced_content_ids, log_extra)
+            return fallback_course_response_or_500(
+                request.areaCode, trip_days, forced_content_ids, log_extra, required_features
+            )
 
         try:
+            allowed_content_ids = None
+            if required_features:
+                allowed_content_ids = _accessible_course_content_ids(
+                    runtime_state.SHARED_RUNTIME,
+                    request.areaCode,
+                    forced_content_ids,
+                    desired_poi_count,
+                    required_features,
+                    accessibility_log_context,
+                )
             content_ids, steps = runtime_state.SHARED_RUNTIME.generate(
                 user_features=user_features,
                 trip_days=trip_days,
                 desired_poi_count=desired_poi_count,
                 duplicate_masking=True,
                 forced_content_ids=forced_content_ids,
+                allowed_content_ids=allowed_content_ids,
             )
         except Exception as exc:
             log_extra = {
@@ -503,7 +622,9 @@ class TravelService:
                 message="course inference failed; using fallback course response",
                 context={**log_extra, "error_type": type(exc).__name__, "alert": True, "alert_severity": "HIGH"},
             )
-            return fallback_course_response_or_500(request.areaCode, trip_days, forced_content_ids, log_extra)
+            return fallback_course_response_or_500(
+                request.areaCode, trip_days, forced_content_ids, log_extra, required_features
+            )
         logger.info(
             "course inference succeeded",
             extra={

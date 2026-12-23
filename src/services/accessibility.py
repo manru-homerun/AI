@@ -5,7 +5,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -19,6 +19,8 @@ BARRIERFREE_MOBILE_APP = "kor_travel_recommendation"
 BARRIERFREE_TIMEOUT_SECONDS = 5.0
 ACCESSIBILITY_LOOKUP_WORKERS = 8
 ACCESSIBILITY_LOOKUP_BUDGET_SECONDS = 8.0
+# Stop a lookup run after this many failures in a row (the API is likely down).
+ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES = 8
 ACCESSIBILITY_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 _features_cache: dict[str, tuple[frozenset[str], float]] = {}
@@ -186,8 +188,11 @@ def filter_content_ids_by_accessibility(
 ) -> list[str]:
     """Return the content IDs that have every required feature, in input order.
 
-    Lookups run in parallel batches and stop after the batch that reaches
-    max_results, or when the time budget runs out. A failed lookup drops the ID.
+    Up to ACCESSIBILITY_LOOKUP_WORKERS lookups run at once, taken in input order.
+    It stops once max_results accessible IDs are found or the time budget runs
+    out, or after ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES failures in a row;
+    lookups still running then finish in the background and fill the cache.
+    A failed lookup drops the ID.
     """
     content_ids = list(content_ids)
     if not required_features:
@@ -196,30 +201,39 @@ def filter_content_ids_by_accessibility(
         return []
 
     deadline = time.monotonic() + ACCESSIBILITY_LOOKUP_BUDGET_SECONDS
-    accessible: list[str] = []
+    accessible_indexes: list[int] = []
+    pending: dict[Future, int] = {}
+    next_index = 0
+    consecutive_failures = 0
     executor = ThreadPoolExecutor(max_workers=ACCESSIBILITY_LOOKUP_WORKERS)
     try:
-        for start in range(0, len(content_ids), ACCESSIBILITY_LOOKUP_WORKERS):
-            batch = content_ids[start : start + ACCESSIBILITY_LOOKUP_WORKERS]
-            futures = [executor.submit(content_accessibility_features, content_id) for content_id in batch]
-            done, _ = wait(futures, timeout=max(deadline - time.monotonic(), 0.0))
-            for content_id, future in zip(batch, futures):
-                if future not in done:
-                    _log_lookup_failure(logger, log_extra, failure_event, content_id, "TimeoutError")
-                    continue
+        while (max_results is None or len(accessible_indexes) < max_results) and (
+            consecutive_failures < ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
+        ):
+            while next_index < len(content_ids) and len(pending) < ACCESSIBILITY_LOOKUP_WORKERS:
+                future = executor.submit(content_accessibility_features, content_ids[next_index])
+                pending[future] = next_index
+                next_index += 1
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=max(deadline - time.monotonic(), 0.0), return_when=FIRST_COMPLETED)
+            if not done:
+                for index in pending.values():
+                    _log_lookup_failure(logger, log_extra, failure_event, content_ids[index], "TimeoutError")
+                break
+            for future in done:
+                index = pending.pop(future)
                 exc = future.exception()
                 if exc is not None:
-                    _log_lookup_failure(logger, log_extra, failure_event, content_id, type(exc).__name__)
+                    consecutive_failures += 1
+                    _log_lookup_failure(logger, log_extra, failure_event, content_ids[index], type(exc).__name__)
                     continue
+                consecutive_failures = 0
                 if required_features.issubset(future.result()):
-                    accessible.append(content_id)
-            if len(done) < len(futures):
-                break
-            if max_results is not None and len(accessible) >= max_results:
-                break
+                    accessible_indexes.append(index)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
-    return accessible
+    return [content_ids[index] for index in sorted(accessible_indexes)]
 
 
 def filter_recommendations_by_accessibility(

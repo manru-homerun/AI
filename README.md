@@ -168,6 +168,15 @@ curl -X POST http://127.0.0.1:8000/recommend \
 
 `travelPersona` must be an integer from 1 to 7. `ageGroup` is temporarily normalized on the AI server to the model buckets: values below 20 use 20, values from 20 to 59 are floored to their 10-year bucket, and values 60 or above use 60. `preferredArea` must contain one to three 5-digit string codes. `contentIdList` is required for `/generate-course` and is treated as a required POI set, not an ordered prefix, when the shared model is available. If course inference fails, the existing regional fallback still places the validated content IDs first and fills the remainder from the requested `areaCode` region. `/generate-course` creates `travelDuration * 6` POIs, up to 6 POIs per day, and `/recommend` always uses top 4 recommendations on the AI server side.
 
+`hasDisabled`, `hasElderly`, and `hasChild` apply to both endpoints. A POI qualifies only when the KTO barrier-free API (`detailWithTour2`) reports every requested condition. A POI whose lookup fails counts as not qualifying.
+
+- `/recommend` returns only POIs that qualify.
+- `/generate-course` looks up the area's model candidates in popularity order, in parallel, and stops once it has found twice as many qualifying POIs as there are open slots. The model then picks from those POIs first. If there are not enough, the rest of the course is filled as usual, so the course always has `travelDuration * 6` POIs.
+  - Required `contentIdList` POIs are kept even if they do not qualify. They are logged as `course_accessibility_required_unmet`.
+  - A shortage is logged as `course_accessibility_shortage`.
+  - The model-free fallback course puts the qualifying POIs from its static list first.
+- Lookup results are cached in the process for 24 hours. The lookups in one request stop after 8 seconds, or after 8 failures in a row, so an outage of the barrier-free API adds less than a second to a request.
+
 ## EC2 Docker Deployment
 
 The production deployment uses Nginx, Docker Compose, FastAPI, ONNX Runtime, Prometheus, node_exporter, and Grafana. PyTorch is not installed in the production image.

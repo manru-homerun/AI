@@ -41,16 +41,37 @@ def test_filter_content_ids_without_required_features_makes_no_call(monkeypatch)
     assert accessibility.filter_content_ids_by_accessibility(["1", "2"], set()) == ["1", "2"]
 
 
-def test_filter_content_ids_stops_after_the_batch_that_reaches_max_results(monkeypatch) -> None:
+def test_filter_content_ids_stops_once_max_results_are_found(monkeypatch) -> None:
     ids = [str(index) for index in range(40)]
     fake_fetch, calls = counting_fetch({content_id: DISABLED_ITEM for content_id in ids})
     monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
 
     result = accessibility.filter_content_ids_by_accessibility(ids, {"disabled"}, max_results=10)
 
-    batch = accessibility.ACCESSIBILITY_LOOKUP_WORKERS
-    assert len(calls) == 2 * batch
-    assert result == ids[: 2 * batch]
+    assert 10 <= len(result) <= len(calls) < 10 + accessibility.ACCESSIBILITY_LOOKUP_WORKERS
+    assert result == [content_id for content_id in ids if content_id in set(result)]
+
+
+def test_one_slow_lookup_does_not_block_the_others(monkeypatch) -> None:
+    release = threading.Event()
+
+    def fetch(content_id):
+        if content_id == "0":
+            release.wait(5)
+        return DISABLED_ITEM
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fetch)
+    started = time.monotonic()
+    try:
+        result = accessibility.filter_content_ids_by_accessibility(
+            [str(index) for index in range(30)], {"disabled"}, max_results=12
+        )
+    finally:
+        release.set()
+
+    assert time.monotonic() - started < 2.0
+    assert "0" not in result
+    assert len(result) >= 12
 
 
 def test_cached_lookup_makes_no_second_call(monkeypatch) -> None:
@@ -107,3 +128,21 @@ def test_lookup_returns_within_the_time_budget(monkeypatch) -> None:
 
     assert result == []
     assert time.monotonic() - started < 2.0
+
+
+def test_lookup_stops_after_consecutive_failures(monkeypatch) -> None:
+    calls: list[str] = []
+    lock = threading.Lock()
+
+    def broken_fetch(content_id):
+        with lock:
+            calls.append(content_id)
+        raise RuntimeError("barrier-free API returned an error")
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", broken_fetch)
+
+    result = accessibility.filter_content_ids_by_accessibility([str(index) for index in range(300)], {"disabled"})
+
+    limit = accessibility.ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
+    assert result == []
+    assert limit <= len(calls) < limit + accessibility.ACCESSIBILITY_LOOKUP_WORKERS
