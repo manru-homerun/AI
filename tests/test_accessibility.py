@@ -146,3 +146,87 @@ def test_lookup_stops_after_consecutive_failures(monkeypatch) -> None:
     limit = accessibility.ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
     assert result == []
     assert limit <= len(calls) < limit + accessibility.ACCESSIBILITY_LOOKUP_WORKERS
+
+
+def test_cache_file_round_trip_survives_a_restart(monkeypatch, tmp_path) -> None:
+    cache_file = tmp_path / "cache" / "accessibility_cache.json"
+    fake_fetch, calls = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+
+    accessibility.configure_accessibility_cache(cache_file)
+    accessibility.filter_content_ids_by_accessibility(["1", "2"], {"disabled"})
+    assert cache_file.exists()
+
+    accessibility.clear_accessibility_cache()
+    accessibility.configure_accessibility_cache(cache_file)
+    result = accessibility.filter_content_ids_by_accessibility(["1", "2"], {"disabled"})
+
+    assert result == ["1"]
+    assert sorted(calls) == ["1", "2"]
+
+
+def test_corrupt_or_unknown_cache_file_starts_empty(monkeypatch, tmp_path, caplog) -> None:
+    fake_fetch, calls = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    other_version = tmp_path / "other.json"
+    other_version.write_text('{"version": 99, "entries": {"1": {"features": [], "fetched_at": 1}}}', encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        for path in (broken, other_version):
+            accessibility.clear_accessibility_cache()
+            accessibility.configure_accessibility_cache(path)
+            assert accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"}) == ["1"]
+
+    assert calls == ["1", "1"]
+    assert [record.event for record in caplog.records].count("accessibility_cache_load_failure") == 2
+
+
+def test_bad_entries_are_skipped_when_loading(tmp_path) -> None:
+    cache_file = tmp_path / "cache.json"
+    cache_file.write_text(
+        '{"version": 1, "entries": {"1": {"features": ["disabled"], "fetched_at": %f},'
+        ' "2": {"features": "disabled"}, "3": "oops"}}' % time.time(),
+        encoding="utf-8",
+    )
+
+    accessibility.configure_accessibility_cache(cache_file)
+
+    assert set(accessibility._features_cache) == {"1"}
+
+
+def test_expired_entry_is_fetched_again(monkeypatch) -> None:
+    fake_fetch, calls = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    accessibility._features_cache["1"] = (
+        frozenset(),
+        time.time() - accessibility.ACCESSIBILITY_CACHE_TTL_SECONDS - 1,
+    )
+
+    assert accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"}) == ["1"]
+    assert calls == ["1"]
+
+
+def test_no_cache_file_is_written_without_a_path(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    fake_fetch, _ = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+
+    accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"})
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cache_save_failure_only_logs(monkeypatch, tmp_path, caplog) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("", encoding="utf-8")
+    fake_fetch, _ = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    accessibility.configure_accessibility_cache(blocker / "cache.json")
+
+    with caplog.at_level(logging.WARNING):
+        result = accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"})
+
+    assert result == ["1"]
+    assert "accessibility_cache_save_failure" in [record.event for record in caplog.records]

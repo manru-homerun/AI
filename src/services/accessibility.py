@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from src.core.logging import get_logger
 from src.fallback.travel import build_openapi_url, data_openapi_key, parse_openapi_items
 from src.schemas.travel import RecommendItem
+
+
+logger = get_logger(__name__)
 
 
 BARRIERFREE_DETAIL_BASE_URL = "https://apis.data.go.kr/B551011/KorWithService2/detailWithTour2"
@@ -21,10 +27,16 @@ ACCESSIBILITY_LOOKUP_WORKERS = 8
 ACCESSIBILITY_LOOKUP_BUDGET_SECONDS = 8.0
 # Stop a lookup run after this many failures in a row (the API is likely down).
 ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES = 8
-ACCESSIBILITY_CACHE_TTL_SECONDS = 24 * 60 * 60
+# Barrier-free details rarely change, and the API allows only 1000 calls a day.
+ACCESSIBILITY_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+ACCESSIBILITY_CACHE_FILE_VERSION = 1
 
+# content_id -> (features, fetched_at as wall-clock time, so it stays valid across restarts)
 _features_cache: dict[str, tuple[frozenset[str], float]] = {}
 _features_cache_lock = threading.Lock()
+_cache_save_lock = threading.Lock()
+_cache_path: Path | None = None
+_cache_dirty = False
 
 DISABLED_FIELDS = {
     "parking",
@@ -141,18 +153,96 @@ def accessibility_features_from_items(items: list[dict[str, Any]]) -> set[str]:
 
 
 def clear_accessibility_cache() -> None:
+    """Forget every cached lookup and the cache file path (used by tests)."""
+    global _cache_path, _cache_dirty
     with _features_cache_lock:
         _features_cache.clear()
+        _cache_path = None
+        _cache_dirty = False
+
+
+def _entries_from_file(path: Path) -> dict[str, tuple[frozenset[str], float]]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("version") != ACCESSIBILITY_CACHE_FILE_VERSION:
+        raise ValueError("unknown accessibility cache file version")
+    entries: dict[str, tuple[frozenset[str], float]] = {}
+    for content_id, entry in dict(payload.get("entries") or {}).items():
+        try:
+            features = entry["features"]
+            if not isinstance(features, list):
+                continue
+            entries[str(content_id)] = (frozenset(str(feature) for feature in features), float(entry["fetched_at"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return entries
+
+
+def configure_accessibility_cache(path: Path | None) -> None:
+    """Keep lookups in this file across restarts and load what it already holds.
+
+    A missing, unreadable or unknown file starts an empty cache.
+    """
+    global _cache_path
+    _cache_path = path
+    if path is None or not path.exists():
+        return
+    try:
+        entries = _entries_from_file(path)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(
+            "accessibility cache file could not be read; starting with an empty cache",
+            extra={"event": "accessibility_cache_load_failure", "error_type": type(exc).__name__},
+        )
+        return
+    with _features_cache_lock:
+        _features_cache.update(entries)
+    logger.info("accessibility cache loaded", extra={"event": "accessibility_cache_loaded", "entries": len(entries)})
+
+
+def save_accessibility_cache() -> None:
+    global _cache_dirty
+    path = _cache_path
+    if path is None:
+        return
+    with _cache_save_lock:
+        with _features_cache_lock:
+            snapshot = {
+                "version": ACCESSIBILITY_CACHE_FILE_VERSION,
+                "entries": {
+                    content_id: {"features": sorted(features), "fetched_at": fetched_at}
+                    for content_id, (features, fetched_at) in _features_cache.items()
+                },
+            }
+            _cache_dirty = False
+        temp_path = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp_path, path)
+        except OSError as exc:
+            with _features_cache_lock:
+                _cache_dirty = True
+            logger.warning(
+                "accessibility cache file could not be written",
+                extra={"event": "accessibility_cache_save_failure", "error_type": type(exc).__name__},
+            )
+
+
+def save_accessibility_cache_if_changed() -> None:
+    if _cache_dirty:
+        save_accessibility_cache()
 
 
 def content_accessibility_features(content_id: str) -> set[str]:
+    global _cache_dirty
     with _features_cache_lock:
         cached = _features_cache.get(content_id)
-    if cached is not None and cached[1] > time.monotonic():
+    if cached is not None and time.time() - cached[1] < ACCESSIBILITY_CACHE_TTL_SECONDS:
         return set(cached[0])
     features = accessibility_features_from_items(fetch_barrierfree_detail_items(content_id))
     with _features_cache_lock:
-        _features_cache[content_id] = (frozenset(features), time.monotonic() + ACCESSIBILITY_CACHE_TTL_SECONDS)
+        _features_cache[content_id] = (frozenset(features), time.time())
+        _cache_dirty = True
     return features
 
 
@@ -233,6 +323,7 @@ def filter_content_ids_by_accessibility(
                     accessible_indexes.append(index)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+    save_accessibility_cache_if_changed()
     return [content_ids[index] for index in sorted(accessible_indexes)]
 
 
