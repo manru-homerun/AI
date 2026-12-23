@@ -343,11 +343,25 @@ class OnnxSharedNextPoiRuntime:
             for token_id in order[:top_k]
         ]
 
-    def fallback_top_k(self, area_code: str, excluded_content_ids: Iterable[Any] = (), top_k: int = 4) -> list[RecommendItem]:
+    def candidate_content_ids_for_area(self, area_code: str) -> list[str]:
+        mask = self.area_token_mask(area_code) & self.train_output_candidate_token_mask
+        content_ids = [self.token_to_content_id[int(token_id)] for token_id in np.flatnonzero(mask)]
+        return sorted(content_ids, key=lambda content_id: (-int(self.content_id_to_visit_count.get(content_id, 0)), content_id))
+
+    def fallback_top_k(
+        self,
+        area_code: str,
+        excluded_content_ids: Iterable[Any] = (),
+        top_k: int = 4,
+        allowed_content_ids: Iterable[Any] | None = None,
+    ) -> list[RecommendItem]:
         excluded = {normalize_content_id(value) for value in excluded_content_ids}
         normalized_area_code = normalize_area_code_5digit(area_code)
         rows = self.poi_master.loc[self.poi_master["area_code"].eq(normalized_area_code)].copy()
         rows = rows.sort_values(["visit_count", "content_id"], ascending=[False, True], kind="mergesort")
+        if allowed_content_ids is not None:
+            allowed = {normalize_content_id(value) for value in allowed_content_ids}
+            rows = rows.loc[rows["content_id"].isin(allowed)]
         rows = rows.loc[~rows["content_id"].isin(excluded)].head(top_k)
         return [
             RecommendItem(
@@ -421,16 +435,25 @@ class OnnxSharedNextPoiRuntime:
         forced_content_ids: list[str] | None = None,
         allowed_content_ids: list[str] | None = None,
     ) -> tuple[list[str], list[GeneratedCourseStep]]:
+        """Generate a course. With allowed_content_ids, each slot is picked from the
+        allowed POIs first; once none are left, it is filled from the area as usual."""
         trip_days = max(int(trip_days), 1)
         desired = int(desired_poi_count) if desired_poi_count is not None else trip_days * COURSE_POIS_PER_DAY
         desired = max(desired, 1)
         area_code = normalize_area_code_5digit(user_features.get("area_code", user_features.get("areaCode", "")))
         required = self.validate_required_content_ids(area_code, forced_content_ids or [], desired)
-        allowed_set = {normalize_content_id(content_id) for content_id in allowed_content_ids or []}
-        if allowed_set:
+        allowed_set: set[str] | None = None
+        allowed_token_mask: np.ndarray | None = None
+        if allowed_content_ids is not None:
+            allowed_set = {normalize_content_id(content_id) for content_id in allowed_content_ids}
             required_outside_allowed = set(required) - allowed_set
             if required_outside_allowed:
                 raise ValueError("contentIdList contains POIs outside allowed_content_ids")
+            allowed_token_mask = np.zeros(len(self.content_id_to_token), dtype=bool)
+            for content_id in allowed_set:
+                token_id = self.content_id_to_token.get(content_id)
+                if token_id is not None:
+                    allowed_token_mask[int(token_id)] = True
 
         all_generated: list[str] = []
         steps: list[GeneratedCourseStep] = []
@@ -447,27 +470,24 @@ class OnnxSharedNextPoiRuntime:
                     area_code,
                     excluded,
                 )
-                if allowed_set:
-                    for token_id, content_id in self.token_to_content_id.items():
-                        if content_id not in allowed_set:
-                            scores[int(token_id)] = -np.inf
                 if missing_required and len(missing_required) >= remaining_slots:
                     next_content_id = self.rank_required_candidates(missing_required, scores)[0]
                     token_id = int(self.content_id_to_token[next_content_id])
                     selected_score = float(scores[token_id]) if np.isfinite(scores[token_id]) else 0.0
                 else:
-                    next_items = self.top_items_from_scores(scores, 1)
-                    if next_items:
-                        next_content_id = next_items[0].content_id
-                        token_id = int(next_items[0].token_id)
-                        selected_score = float(next_items[0].score)
-                    else:
-                        fallback_items = self.fallback_top_k(area_code, excluded, 1)
-                        if not fallback_items:
-                            raise ValueError("no valid content_id candidates are available")
-                        next_content_id = fallback_items[0].content_id
-                        token_id = int(fallback_items[0].token_id)
-                        selected_score = float(fallback_items[0].score)
+                    next_items: list[RecommendItem] = []
+                    if allowed_set is not None:
+                        allowed_scores = np.where(allowed_token_mask, scores, -np.inf).astype(np.float32)
+                        next_items = self.top_items_from_scores(allowed_scores, 1) or self.fallback_top_k(
+                            area_code, excluded, 1, allowed_content_ids=allowed_set
+                        )
+                    if not next_items:
+                        next_items = self.top_items_from_scores(scores, 1) or self.fallback_top_k(area_code, excluded, 1)
+                    if not next_items:
+                        raise ValueError("no valid content_id candidates are available")
+                    next_content_id = next_items[0].content_id
+                    token_id = int(next_items[0].token_id)
+                    selected_score = float(next_items[0].score)
                 all_generated.append(next_content_id)
                 current_day_sequence.append(next_content_id)
                 steps.append(
