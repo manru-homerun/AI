@@ -31,6 +31,8 @@ EVENT_LABELS = {
     "recommend_fallback_failure": "추천 fallback 생성 실패",
     "course_fallback_failure": "코스 fallback 생성 실패",
     "request_failed": "처리되지 않은 서버 오류",
+    "accessibility_daily_budget_exhausted": "무장애 API 일일 호출 예산 소진",
+    "accessibility_quota_exceeded": "무장애 API 일일 호출 한도 초과",
 }
 EVENT_DESCRIPTIONS = {
     "runtime_initialization_failure": "모델 런타임 초기화에 실패했습니다. artifact 경로 또는 필수 파일을 확인하세요.",
@@ -40,6 +42,8 @@ EVENT_DESCRIPTIONS = {
     "recommend_fallback_failure": "추천 fallback 생성까지 실패했습니다. 사용자 요청이 500으로 실패할 수 있습니다.",
     "course_fallback_failure": "코스 fallback 생성까지 실패했습니다. 사용자 요청이 500으로 실패할 수 있습니다.",
     "request_failed": "처리되지 않은 서버 오류입니다. request_id로 서버 로그를 확인하세요.",
+    "accessibility_daily_budget_exhausted": "오늘 무장애 API 호출 예산을 모두 사용했습니다. 자정(KST)까지 캐시된 결과만 사용합니다.",
+    "accessibility_quota_exceeded": "무장애 API가 일일 호출 한도 초과를 반환했습니다. 자정(KST)까지 캐시된 결과만 사용합니다.",
 }
 ERROR_TYPE_LABELS = {
     "FileNotFoundError": "필요한 파일을 찾을 수 없음",

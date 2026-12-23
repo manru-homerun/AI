@@ -7,12 +7,15 @@ import threading
 import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from src.core.alerting import notify_discord
 from src.core.logging import get_logger
+from src.core.metrics import record_accessibility_api_call
 from src.fallback.travel import build_openapi_url, data_openapi_key, parse_openapi_items
 from src.schemas.travel import RecommendItem
 
@@ -30,6 +33,11 @@ ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES = 8
 # Barrier-free details rarely change, and the API allows only 1000 calls a day.
 ACCESSIBILITY_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 ACCESSIBILITY_CACHE_FILE_VERSION = 1
+# Calls allowed per KST day; the rest of the API's 1000-call limit is headroom for other callers.
+ACCESSIBILITY_DAILY_CALL_BUDGET = int(os.environ.get("ACCESSIBILITY_DAILY_CALL_BUDGET", "900"))
+KST = timezone(timedelta(hours=9))
+QUOTA_EXCEEDED_MARKER = "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS"
+QUOTA_EXCEEDED_RESULT_CODE = "22"
 
 # content_id -> (features, fetched_at as wall-clock time, so it stays valid across restarts)
 _features_cache: dict[str, tuple[frozenset[str], float]] = {}
@@ -37,6 +45,16 @@ _features_cache_lock = threading.Lock()
 _cache_save_lock = threading.Lock()
 _cache_path: Path | None = None
 _cache_dirty = False
+_daily_calls = {"date": "", "count": 0}
+_alerted: set[tuple[str, str]] = set()
+
+
+class AccessibilityBudgetExhausted(RuntimeError):
+    """Today's call budget is used up, so the API is not called."""
+
+
+class AccessibilityQuotaExceeded(RuntimeError):
+    """The API reported that the key's daily limit is exceeded."""
 
 DISABLED_FIELDS = {
     "parking",
@@ -111,12 +129,24 @@ def fetch_barrierfree_detail_items(
     url = build_openapi_url(base_url, params)
     try:
         with urlopen(url, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except (HTTPError, URLError, TimeoutError, socket.timeout, OSError, json.JSONDecodeError) as exc:
+            body = response.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        if exc.code == 429:
+            raise AccessibilityQuotaExceeded("barrier-free API daily limit exceeded") from exc
+        raise RuntimeError(f"barrier-free API request failed: {type(exc).__name__}") from exc
+    except (URLError, TimeoutError, socket.timeout, OSError) as exc:
+        raise RuntimeError(f"barrier-free API request failed: {type(exc).__name__}") from exc
+    if QUOTA_EXCEEDED_MARKER in body:
+        raise AccessibilityQuotaExceeded("barrier-free API daily limit exceeded")
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
         raise RuntimeError(f"barrier-free API request failed: {type(exc).__name__}") from exc
 
     header = payload.get("response", {}).get("header", {})
     result_code = str(header.get("resultCode", ""))
+    if result_code == QUOTA_EXCEEDED_RESULT_CODE:
+        raise AccessibilityQuotaExceeded("barrier-free API daily limit exceeded")
     if result_code and result_code != "0000":
         raise RuntimeError("barrier-free API returned an error")
     return parse_openapi_items(payload)
@@ -159,12 +189,68 @@ def clear_accessibility_cache() -> None:
         _features_cache.clear()
         _cache_path = None
         _cache_dirty = False
+        _daily_calls.update(date="", count=0)
+        _alerted.clear()
+
+
+def kst_today() -> str:
+    return datetime.now(KST).date().isoformat()
+
+
+def _reserve_api_call() -> bool:
+    """Count one API call for today; False when today's budget is used up."""
+    global _cache_dirty
+    today = kst_today()
+    with _features_cache_lock:
+        if _daily_calls["date"] != today:
+            _daily_calls.update(date=today, count=0)
+        if _daily_calls["count"] >= ACCESSIBILITY_DAILY_CALL_BUDGET:
+            return False
+        _daily_calls["count"] += 1
+        _cache_dirty = True
+        return True
+
+
+def _mark_budget_used_up() -> None:
+    global _cache_dirty
+    today = kst_today()
+    with _features_cache_lock:
+        if _daily_calls["date"] != today:
+            _daily_calls.update(date=today, count=0)
+        _daily_calls["count"] = max(_daily_calls["count"], ACCESSIBILITY_DAILY_CALL_BUDGET)
+        _cache_dirty = True
+
+
+def daily_call_count() -> int:
+    with _features_cache_lock:
+        return _daily_calls["count"] if _daily_calls["date"] == kst_today() else 0
+
+
+def _alert_once_per_day(event: str, message: str) -> None:
+    key = (event, kst_today())
+    with _features_cache_lock:
+        if key in _alerted:
+            return
+        _alerted.add(key)
+    context = {
+        "event": event,
+        "daily_call_count": daily_call_count(),
+        "daily_call_budget": ACCESSIBILITY_DAILY_CALL_BUDGET,
+        "alert": True,
+        "alert_severity": "HIGH",
+    }
+    logger.warning(message, extra=context)
+    notify_discord(event=event, severity="HIGH", message=message, context=context)
 
 
 def _entries_from_file(path: Path) -> dict[str, tuple[frozenset[str], float]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or payload.get("version") != ACCESSIBILITY_CACHE_FILE_VERSION:
         raise ValueError("unknown accessibility cache file version")
+    calls = payload.get("calls")
+    if isinstance(calls, dict) and isinstance(calls.get("date"), str) and isinstance(calls.get("count"), int):
+        with _features_cache_lock:
+            _daily_calls.update(date=calls["date"], count=calls["count"])
     entries: dict[str, tuple[frozenset[str], float]] = {}
     for content_id, entry in dict(payload.get("entries") or {}).items():
         try:
@@ -212,6 +298,7 @@ def save_accessibility_cache() -> None:
                     content_id: {"features": sorted(features), "fetched_at": fetched_at}
                     for content_id, (features, fetched_at) in _features_cache.items()
                 },
+                "calls": dict(_daily_calls),
             }
             _cache_dirty = False
         temp_path = path.with_name(path.name + ".tmp")
@@ -239,7 +326,35 @@ def content_accessibility_features(content_id: str) -> set[str]:
         cached = _features_cache.get(content_id)
     if cached is not None and time.time() - cached[1] < ACCESSIBILITY_CACHE_TTL_SECONDS:
         return set(cached[0])
-    features = accessibility_features_from_items(fetch_barrierfree_detail_items(content_id))
+    # An expired entry is still a better answer than none when the API cannot be used.
+    if not _reserve_api_call():
+        record_accessibility_api_call("budget_exhausted")
+        _alert_once_per_day(
+            "accessibility_daily_budget_exhausted",
+            "barrier-free API daily call budget is used up; using cached results only",
+        )
+        if cached is not None:
+            return set(cached[0])
+        raise AccessibilityBudgetExhausted("barrier-free API daily call budget is used up")
+    try:
+        items = fetch_barrierfree_detail_items(content_id)
+    except AccessibilityQuotaExceeded:
+        record_accessibility_api_call("quota_exceeded")
+        _mark_budget_used_up()
+        _alert_once_per_day(
+            "accessibility_quota_exceeded",
+            "barrier-free API daily limit exceeded; no more calls today",
+        )
+        if cached is not None:
+            return set(cached[0])
+        raise
+    except Exception:
+        record_accessibility_api_call("error")
+        if cached is not None:
+            return set(cached[0])
+        raise
+    record_accessibility_api_call("ok")
+    features = accessibility_features_from_items(items)
     with _features_cache_lock:
         _features_cache[content_id] = (frozenset(features), time.time())
         _cache_dirty = True
@@ -295,10 +410,13 @@ def filter_content_ids_by_accessibility(
     pending: dict[Future, int] = {}
     next_index = 0
     consecutive_failures = 0
+    api_unavailable = False
     executor = ThreadPoolExecutor(max_workers=ACCESSIBILITY_LOOKUP_WORKERS)
     try:
-        while (max_results is None or len(accessible_indexes) < max_results) and (
-            consecutive_failures < ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
+        while (
+            (max_results is None or len(accessible_indexes) < max_results)
+            and consecutive_failures < ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
+            and not api_unavailable
         ):
             while next_index < len(content_ids) and len(pending) < ACCESSIBILITY_LOOKUP_WORKERS:
                 future = executor.submit(content_accessibility_features, content_ids[next_index])
@@ -316,6 +434,9 @@ def filter_content_ids_by_accessibility(
                 exc = future.exception()
                 if exc is not None:
                     consecutive_failures += 1
+                    api_unavailable = api_unavailable or isinstance(
+                        exc, (AccessibilityBudgetExhausted, AccessibilityQuotaExceeded)
+                    )
                     _log_lookup_failure(logger, log_extra, failure_event, content_ids[index], type(exc).__name__)
                     continue
                 consecutive_failures = 0

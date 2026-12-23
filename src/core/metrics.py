@@ -34,6 +34,17 @@ model_info = Gauge(
     registry=registry,
 )
 
+accessibility_api_calls_total = Counter(
+    "api_accessibility_api_calls",
+    "Barrier-free API lookups by result (ok, error, quota_exceeded, budget_exhausted).",
+    labelnames=("result",),
+    registry=registry,
+)
+
+
+def record_accessibility_api_call(result: str) -> None:
+    accessibility_api_calls_total.labels(result=result).inc()
+
 
 def set_model_info(model_version: str | None) -> None:
     model_info.clear()
