@@ -736,3 +736,21 @@ def test_generate_course_without_flags_makes_no_accessibility_call(
         assert content_ids == expected
     else:
         assert runtime.allowed_calls == [None]
+
+
+def test_generate_course_keeps_full_length_when_the_daily_budget_is_used_up(monkeypatch, backend_payload) -> None:
+    monkeypatch.setattr(accessibility, "ACCESSIBILITY_DAILY_CALL_BUDGET", 0)
+    monkeypatch.setattr(accessibility, "notify_discord", lambda **_kwargs: None)
+
+    def fail_if_called(_content_id):
+        raise AssertionError("accessibility API should not be called")
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fail_if_called)
+    pool, _ = mixed_pool(30)
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", AccessibleCourseRuntime(pool))
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json={**backend_payload, "hasDisabled": True})
+
+    assert response.status_code == 200
+    assert len(response.json()["content_id_sequence"]) == 12

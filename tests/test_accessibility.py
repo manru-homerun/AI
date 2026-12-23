@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from urllib.error import HTTPError
+
+import pytest
 
 from src.services import accessibility
 
@@ -146,3 +149,209 @@ def test_lookup_stops_after_consecutive_failures(monkeypatch) -> None:
     limit = accessibility.ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
     assert result == []
     assert limit <= len(calls) < limit + accessibility.ACCESSIBILITY_LOOKUP_WORKERS
+
+
+def test_cache_file_round_trip_survives_a_restart(monkeypatch, tmp_path) -> None:
+    cache_file = tmp_path / "cache" / "accessibility_cache.json"
+    fake_fetch, calls = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+
+    accessibility.configure_accessibility_cache(cache_file)
+    accessibility.filter_content_ids_by_accessibility(["1", "2"], {"disabled"})
+    assert cache_file.exists()
+
+    accessibility.clear_accessibility_cache()
+    accessibility.configure_accessibility_cache(cache_file)
+    result = accessibility.filter_content_ids_by_accessibility(["1", "2"], {"disabled"})
+
+    assert result == ["1"]
+    assert sorted(calls) == ["1", "2"]
+
+
+def test_corrupt_or_unknown_cache_file_starts_empty(monkeypatch, tmp_path, caplog) -> None:
+    fake_fetch, calls = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    other_version = tmp_path / "other.json"
+    other_version.write_text('{"version": 99, "entries": {"1": {"features": [], "fetched_at": 1}}}', encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        for path in (broken, other_version):
+            accessibility.clear_accessibility_cache()
+            accessibility.configure_accessibility_cache(path)
+            assert accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"}) == ["1"]
+
+    assert calls == ["1", "1"]
+    assert [record.event for record in caplog.records].count("accessibility_cache_load_failure") == 2
+
+
+def test_bad_entries_are_skipped_when_loading(tmp_path) -> None:
+    cache_file = tmp_path / "cache.json"
+    cache_file.write_text(
+        '{"version": 1, "entries": {"1": {"features": ["disabled"], "fetched_at": %f},'
+        ' "2": {"features": "disabled"}, "3": "oops"}}' % time.time(),
+        encoding="utf-8",
+    )
+
+    accessibility.configure_accessibility_cache(cache_file)
+
+    assert set(accessibility._features_cache) == {"1"}
+
+
+def test_expired_entry_is_fetched_again(monkeypatch) -> None:
+    fake_fetch, calls = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    accessibility._features_cache["1"] = (
+        frozenset(),
+        time.time() - accessibility.ACCESSIBILITY_CACHE_TTL_SECONDS - 1,
+    )
+
+    assert accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"}) == ["1"]
+    assert calls == ["1"]
+
+
+def test_no_cache_file_is_written_without_a_path(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    fake_fetch, _ = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+
+    accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"})
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cache_save_failure_only_logs(monkeypatch, tmp_path, caplog) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("", encoding="utf-8")
+    fake_fetch, _ = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    accessibility.configure_accessibility_cache(blocker / "cache.json")
+
+    with caplog.at_level(logging.WARNING):
+        result = accessibility.filter_content_ids_by_accessibility(["1"], {"disabled"})
+
+    assert result == ["1"]
+    assert "accessibility_cache_save_failure" in [record.event for record in caplog.records]
+
+
+def test_budget_stops_api_calls_for_the_day(monkeypatch) -> None:
+    monkeypatch.setattr(accessibility, "ACCESSIBILITY_DAILY_CALL_BUDGET", 3)
+    monkeypatch.setattr(accessibility, "notify_discord", lambda **_kwargs: None)
+    fake_fetch, calls = counting_fetch({})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+
+    result = accessibility.filter_content_ids_by_accessibility([str(index) for index in range(30)], {"disabled"})
+
+    assert result == []
+    assert len(calls) == 3
+    assert accessibility.daily_call_count() == 3
+
+
+def test_expired_entry_is_used_when_the_budget_is_used_up(monkeypatch) -> None:
+    monkeypatch.setattr(accessibility, "ACCESSIBILITY_DAILY_CALL_BUDGET", 0)
+    monkeypatch.setattr(accessibility, "notify_discord", lambda **_kwargs: None)
+    fake_fetch, calls = counting_fetch({})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    expired = time.time() - accessibility.ACCESSIBILITY_CACHE_TTL_SECONDS - 1
+    accessibility._features_cache["1"] = (frozenset({"disabled"}), expired)
+
+    assert accessibility.filter_content_ids_by_accessibility(["1", "2"], {"disabled"}) == ["1"]
+    assert calls == []
+
+
+def test_daily_count_resets_on_a_new_kst_day(monkeypatch) -> None:
+    monkeypatch.setattr(accessibility, "ACCESSIBILITY_DAILY_CALL_BUDGET", 2)
+    monkeypatch.setattr(accessibility, "notify_discord", lambda **_kwargs: None)
+    fake_fetch, calls = counting_fetch({})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    today = {"value": "2026-12-24"}
+    monkeypatch.setattr(accessibility, "kst_today", lambda: today["value"])
+
+    accessibility.filter_content_ids_by_accessibility(["1", "2", "3"], {"disabled"})
+    today["value"] = "2026-12-25"
+    accessibility.filter_content_ids_by_accessibility(["3", "4", "5"], {"disabled"})
+
+    assert sorted(calls) == ["1", "2", "3", "4"]
+
+
+def test_kst_day_starts_at_midnight_kst() -> None:
+    assert accessibility.KST.utcoffset(None).total_seconds() == 9 * 3600
+
+
+class FakeBodyResponse:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def read(self):
+        return self.body
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "http_429",
+        b"<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"
+        b"</returnAuthMsg><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>",
+        b'{"response":{"header":{"resultCode":"22","resultMsg":"daily limit"}}}',
+    ],
+)
+def test_quota_response_marks_the_day_used_up_and_alerts_once(monkeypatch, response) -> None:
+    def fake_urlopen(url, timeout):
+        if response == "http_429":
+            raise HTTPError(url, 429, "Too Many Requests", hdrs=None, fp=None)
+        return FakeBodyResponse(response)
+
+    alerts: list[str] = []
+    monkeypatch.setattr(accessibility, "urlopen", fake_urlopen)
+    monkeypatch.setattr(accessibility, "data_openapi_key", lambda: "plain-key")
+    monkeypatch.setattr(accessibility, "notify_discord", lambda **kwargs: alerts.append(kwargs["event"]))
+
+    with pytest.raises(accessibility.AccessibilityQuotaExceeded):
+        accessibility.fetch_barrierfree_detail_items("1")
+    first = accessibility.filter_content_ids_by_accessibility([str(index) for index in range(20)], {"disabled"})
+    second = accessibility.filter_content_ids_by_accessibility(["99"], {"disabled"})
+
+    assert first == second == []
+    assert accessibility.daily_call_count() == accessibility.ACCESSIBILITY_DAILY_CALL_BUDGET
+    assert alerts.count("accessibility_quota_exceeded") == 1
+    assert alerts.count("accessibility_daily_budget_exhausted") == 1
+
+
+def test_daily_count_is_saved_in_the_cache_file(monkeypatch, tmp_path) -> None:
+    cache_file = tmp_path / "cache.json"
+    fake_fetch, _ = counting_fetch({"1": DISABLED_ITEM})
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    accessibility.configure_accessibility_cache(cache_file)
+
+    accessibility.filter_content_ids_by_accessibility(["1", "2"], {"disabled"})
+    accessibility.clear_accessibility_cache()
+    accessibility.configure_accessibility_cache(cache_file)
+
+    assert accessibility.daily_call_count() == 2
+
+
+def test_api_call_results_are_counted_in_metrics(monkeypatch) -> None:
+    from src.core import metrics
+
+    def value(result: str) -> float:
+        return metrics.registry.get_sample_value("api_accessibility_api_calls_total", {"result": result}) or 0.0
+
+    def flaky_fetch(content_id):
+        if content_id == "2":
+            raise RuntimeError("barrier-free API request failed")
+        return DISABLED_ITEM
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", flaky_fetch)
+    before = {result: value(result) for result in ("ok", "error")}
+
+    accessibility.filter_content_ids_by_accessibility(["1", "2", "3"], {"disabled"})
+
+    assert value("ok") - before["ok"] == 2
+    assert value("error") - before["error"] == 1

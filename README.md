@@ -175,7 +175,14 @@ curl -X POST http://127.0.0.1:8000/recommend \
   - Required `contentIdList` POIs are kept even if they do not qualify. They are logged as `course_accessibility_required_unmet`.
   - A shortage is logged as `course_accessibility_shortage`.
   - The model-free fallback course puts the qualifying POIs from its static list first.
-- Lookup results are cached in the process for 24 hours. The lookups in one request stop after 8 seconds, or after 8 failures in a row, so an outage of the barrier-free API adds less than a second to a request.
+- The lookups in one request stop after 8 seconds, or after 8 failures in a row, so an outage of the barrier-free API adds less than a second to a request.
+- Lookup results are cached for 7 days. When `ACCESSIBILITY_CACHE_PATH` is set (Docker Compose sets `/app/cache/accessibility_cache.json` on the `accessibility-cache` volume), the cache is kept in that file. Restarts and deploys then keep it, and at startup a background thread fills it.
+  - The thread looks up each area's model candidates one at a time, the most popular first. It only looks up POIs that are missing or expired. Requests are not blocked meanwhile.
+  - Without the variable, as in local runs and tests, the cache stays in memory and nothing runs at startup.
+- The barrier-free API key allows 1000 calls a day. ai-api stops calling it after `ACCESSIBILITY_DAILY_CALL_BUDGET` calls (default 900), counted per KST day and kept in the cache file. The startup fill uses at most 300 of them.
+  - When the budget is used up, or the API reports its own limit (HTTP 429 or code 22), only cached results are used until midnight KST. Expired entries count too.
+  - A POI with no cached result does not qualify.
+  - Either case is logged and sent to Discord once a day (`accessibility_daily_budget_exhausted`, `accessibility_quota_exceeded`). Grafana shows calls by result (`api_accessibility_api_calls_total`).
 
 ## EC2 Docker Deployment
 

@@ -18,9 +18,13 @@ services:
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       CENTRAL_TOURISM_BASE_YM: ${CENTRAL_TOURISM_BASE_YM:-202504}
       CENTRAL_TOURISM_API_URL: ${CENTRAL_TOURISM_API_URL:-https://apis.data.go.kr/B551011/LocgoHubTarService1/areaBasedList1}
+      ACCESSIBILITY_CACHE_PATH: ${ACCESSIBILITY_CACHE_PATH:-/app/cache/accessibility_cache.json}
+      ACCESSIBILITY_DAILY_CALL_BUDGET: ${ACCESSIBILITY_DAILY_CALL_BUDGET:-900}
     # releases/<name>/ + current -> releases/<name> (relative link, so it also resolves inside the container).
     volumes:
       - ${MODEL_ROOT:-/opt/travel-ai/models}:/app/models:ro
+      # Barrier-free lookups and today's call count, kept across restarts and deploys.
+      - accessibility-cache:/app/cache
     networks:
       - travel-ai
     logging:
@@ -128,3 +132,4 @@ networks:
 volumes:
   prometheus-data:
   grafana-data:
+  accessibility-cache:
