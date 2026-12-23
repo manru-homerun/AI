@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import socket
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Iterable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -14,6 +17,14 @@ from src.schemas.travel import RecommendItem
 BARRIERFREE_DETAIL_BASE_URL = "https://apis.data.go.kr/B551011/KorWithService2/detailWithTour2"
 BARRIERFREE_MOBILE_APP = "kor_travel_recommendation"
 BARRIERFREE_TIMEOUT_SECONDS = 5.0
+ACCESSIBILITY_LOOKUP_WORKERS = 8
+ACCESSIBILITY_LOOKUP_BUDGET_SECONDS = 8.0
+# Stop a lookup run after this many failures in a row (the API is likely down).
+ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES = 8
+ACCESSIBILITY_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+_features_cache: dict[str, tuple[frozenset[str], float]] = {}
+_features_cache_lock = threading.Lock()
 
 DISABLED_FIELDS = {
     "parking",
@@ -129,6 +140,102 @@ def accessibility_features_from_items(items: list[dict[str, Any]]) -> set[str]:
     return _features_from_field_names(items)
 
 
+def clear_accessibility_cache() -> None:
+    with _features_cache_lock:
+        _features_cache.clear()
+
+
+def content_accessibility_features(content_id: str) -> set[str]:
+    with _features_cache_lock:
+        cached = _features_cache.get(content_id)
+    if cached is not None and cached[1] > time.monotonic():
+        return set(cached[0])
+    features = accessibility_features_from_items(fetch_barrierfree_detail_items(content_id))
+    with _features_cache_lock:
+        _features_cache[content_id] = (frozenset(features), time.monotonic() + ACCESSIBILITY_CACHE_TTL_SECONDS)
+    return features
+
+
+def _log_lookup_failure(
+    logger: Any,
+    log_extra: Mapping[str, Any] | None,
+    failure_event: str,
+    content_id: str,
+    error_type: str,
+) -> None:
+    if logger is None:
+        return
+    logger.warning(
+        "barrier-free filtering dropped candidate after API failure",
+        extra={
+            **(dict(log_extra or {})),
+            "event": failure_event,
+            "content_id": content_id,
+            "fallback_reason": "accessibility_api_error",
+            "error_type": error_type,
+        },
+    )
+
+
+def filter_content_ids_by_accessibility(
+    content_ids: Iterable[str],
+    required_features: set[str],
+    *,
+    max_results: int | None = None,
+    log_extra: Mapping[str, Any] | None = None,
+    logger: Any = None,
+    failure_event: str = "accessibility_filter_failure",
+) -> list[str]:
+    """Return the content IDs that have every required feature, in input order.
+
+    Up to ACCESSIBILITY_LOOKUP_WORKERS lookups run at once, taken in input order.
+    It stops once max_results accessible IDs are found or the time budget runs
+    out, or after ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES failures in a row;
+    lookups still running then finish in the background and fill the cache.
+    A failed lookup drops the ID.
+    """
+    content_ids = list(content_ids)
+    if not required_features:
+        return content_ids
+    if max_results is not None and max_results <= 0:
+        return []
+
+    deadline = time.monotonic() + ACCESSIBILITY_LOOKUP_BUDGET_SECONDS
+    accessible_indexes: list[int] = []
+    pending: dict[Future, int] = {}
+    next_index = 0
+    consecutive_failures = 0
+    executor = ThreadPoolExecutor(max_workers=ACCESSIBILITY_LOOKUP_WORKERS)
+    try:
+        while (max_results is None or len(accessible_indexes) < max_results) and (
+            consecutive_failures < ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES
+        ):
+            while next_index < len(content_ids) and len(pending) < ACCESSIBILITY_LOOKUP_WORKERS:
+                future = executor.submit(content_accessibility_features, content_ids[next_index])
+                pending[future] = next_index
+                next_index += 1
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=max(deadline - time.monotonic(), 0.0), return_when=FIRST_COMPLETED)
+            if not done:
+                for index in pending.values():
+                    _log_lookup_failure(logger, log_extra, failure_event, content_ids[index], "TimeoutError")
+                break
+            for future in done:
+                index = pending.pop(future)
+                exc = future.exception()
+                if exc is not None:
+                    consecutive_failures += 1
+                    _log_lookup_failure(logger, log_extra, failure_event, content_ids[index], type(exc).__name__)
+                    continue
+                consecutive_failures = 0
+                if required_features.issubset(future.result()):
+                    accessible_indexes.append(index)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return [content_ids[index] for index in sorted(accessible_indexes)]
+
+
 def filter_recommendations_by_accessibility(
     recommendations: list[RecommendItem],
     required_features: set[str],
@@ -139,23 +246,13 @@ def filter_recommendations_by_accessibility(
     if not required_features:
         return recommendations
 
-    filtered: list[RecommendItem] = []
-    for item in recommendations:
-        try:
-            features = accessibility_features_from_items(fetch_barrierfree_detail_items(item.content_id))
-        except Exception as exc:
-            if logger is not None:
-                logger.warning(
-                    "barrier-free filtering dropped candidate after API failure",
-                    extra={
-                        **(dict(log_extra or {})),
-                        "event": "recommend_accessibility_filter_failure",
-                        "content_id": item.content_id,
-                        "fallback_reason": "accessibility_api_error",
-                        "error_type": type(exc).__name__,
-                    },
-                )
-            continue
-        if required_features.issubset(features):
-            filtered.append(item)
-    return filtered
+    accessible_ids = set(
+        filter_content_ids_by_accessibility(
+            [item.content_id for item in recommendations],
+            required_features,
+            log_extra=log_extra,
+            logger=logger,
+            failure_event="recommend_accessibility_filter_failure",
+        )
+    )
+    return [item for item in recommendations if item.content_id in accessible_ids]

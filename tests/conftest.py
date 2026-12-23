@@ -9,9 +9,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.api import tiny_gru_app
+from src.services import accessibility
 
 
 AREA_FALLBACK_IDS = tiny_gru_app.FALLBACK_CONTENT_IDS_BY_AREA
+
+
+@pytest.fixture(autouse=True)
+def clear_accessibility_cache():
+    accessibility.clear_accessibility_cache()
+    yield
+    accessibility.clear_accessibility_cache()
 
 
 @pytest.fixture

@@ -10,7 +10,7 @@ from src.api import tiny_gru_app
 from src.core import alerting
 from src.core.config import COURSE_POIS_PER_DAY
 from src.inference import runtime as runtime_state
-from src.services import travel_service
+from src.services import accessibility, travel_service
 
 
 class DummyCourseRuntime:
@@ -527,3 +527,212 @@ def test_swagger_examples_use_backend_contract_defaults() -> None:
     assert "top_k" not in suggestions_example
     assert "RecommendRequest" not in schemas
     assert "GenerateCourseRequest" not in schemas
+
+
+BRAILLE_ONLY = [{"braileblock": "점자블록 있음"}]  # disabled
+WHEELCHAIR = [{"wheelchair": "휠체어 대여 가능"}]  # disabled + elderly
+STROLLER = [{"stroller": "유모차 대여 가능"}]  # child
+FULL_ACCESS = [{"wheelchair": "휠체어 대여 가능", "stroller": "유모차 대여 가능"}]  # all three
+ITEM_FEATURES = {
+    id(BRAILLE_ONLY): {"disabled"},
+    id(WHEELCHAIR): {"disabled", "elderly"},
+    id(STROLLER): {"child"},
+    id(FULL_ACCESS): {"disabled", "elderly", "child"},
+}
+
+
+class AccessibleCourseRuntime:
+    """Fake runtime that follows the real policy: allowed POIs first, then the rest of the pool."""
+
+    def __init__(self, pool: list[str]) -> None:
+        self.pool = pool
+        self.allowed_calls: list[list[str] | None] = []
+
+    def candidate_content_ids_for_area(self, area_code):
+        return list(self.pool)
+
+    def generate(
+        self,
+        user_features,
+        trip_days,
+        desired_poi_count=None,
+        duplicate_masking=True,
+        forced_content_ids=None,
+        allowed_content_ids=None,
+    ):
+        self.allowed_calls.append(None if allowed_content_ids is None else list(allowed_content_ids))
+        desired = int(desired_poi_count or trip_days * COURSE_POIS_PER_DAY)
+        ordered = [*(forced_content_ids or []), *(allowed_content_ids or []), *self.pool]
+        content_ids = list(dict.fromkeys(ordered))[:desired]
+        steps = [
+            tiny_gru_app.GenerateCourseStep(
+                rank=index + 1,
+                day_index=index // COURSE_POIS_PER_DAY + 1,
+                slot_index=index % COURSE_POIS_PER_DAY + 1,
+                content_id=content_id,
+                token_id=index + 3,
+                score=1.0,
+            )
+            for index, content_id in enumerate(content_ids)
+        ]
+        return content_ids, steps
+
+
+class FailingAccessibleCourseRuntime(AccessibleCourseRuntime):
+    def generate(self, *_args, **_kwargs):
+        raise RuntimeError("course decoder exploded")
+
+
+def install_fake_barrierfree(monkeypatch, items_by_id: dict[str, list[dict]]) -> list[str]:
+    calls: list[str] = []
+
+    def fake_fetch(content_id):
+        calls.append(content_id)
+        return items_by_id.get(content_id, [])
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fake_fetch)
+    return calls
+
+
+def mixed_pool(size: int = 80) -> tuple[list[str], dict[str, list[dict]]]:
+    pool = [f"90{index:05d}" for index in range(size)]
+    kinds = [BRAILLE_ONLY, WHEELCHAIR, STROLLER, FULL_ACCESS, []]
+    return pool, {content_id: kinds[index % len(kinds)] for index, content_id in enumerate(pool)}
+
+
+@pytest.mark.parametrize(
+    "flags, required",
+    [
+        ({"hasDisabled": 1}, {"disabled"}),
+        ({"hasElderly": 1}, {"elderly"}),
+        ({"hasChild": 1}, {"child"}),
+        ({"hasDisabled": 1, "hasElderly": 1, "hasChild": 1}, {"disabled", "elderly", "child"}),
+    ],
+)
+def test_generate_course_uses_only_accessible_candidates(monkeypatch, backend_payload, flags, required) -> None:
+    pool, items = mixed_pool()
+    install_fake_barrierfree(monkeypatch, items)
+    runtime = AccessibleCourseRuntime(pool)
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", runtime)
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json={**backend_payload, **flags})
+
+    assert response.status_code == 200
+    content_ids = response.json()["content_id_sequence"]
+    forced = backend_payload["contentIdList"]
+    assert len(content_ids) == 12
+    assert content_ids[:2] == forced
+    allowed = runtime.allowed_calls[-1]
+    assert allowed[:2] == forced
+    assert allowed[2:]
+    assert all(required <= ITEM_FEATURES[id(items[content_id])] for content_id in allowed[2:])
+    assert all(required <= ITEM_FEATURES[id(items[content_id])] for content_id in content_ids[2:])
+
+
+def test_generate_course_fills_shortage_after_accessible_pois(monkeypatch, caplog, backend_payload) -> None:
+    pool = [f"90{index:05d}" for index in range(30)]
+    accessible = [pool[4], pool[11], pool[25]]
+    install_fake_barrierfree(monkeypatch, {content_id: WHEELCHAIR for content_id in accessible})
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", AccessibleCourseRuntime(pool))
+    caplog.set_level(logging.WARNING)
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json={**backend_payload, "hasDisabled": True})
+
+    assert response.status_code == 200
+    content_ids = response.json()["content_id_sequence"]
+    assert len(content_ids) == 12
+    assert content_ids[2:5] == accessible
+    record = next(item for item in caplog.records if item.event == "course_accessibility_shortage")
+    assert record.open_slots == 10
+    assert record.accessible_count == 3
+
+
+def test_generate_course_keeps_required_pois_that_fail_and_logs_them(monkeypatch, caplog, backend_payload) -> None:
+    pool, items = mixed_pool()
+    install_fake_barrierfree(monkeypatch, items)
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", AccessibleCourseRuntime(pool))
+    caplog.set_level(logging.WARNING)
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json={**backend_payload, "hasDisabled": True})
+
+    assert response.status_code == 200
+    forced = backend_payload["contentIdList"]
+    assert response.json()["content_id_sequence"][:2] == forced
+    record = next(item for item in caplog.records if item.event == "course_accessibility_required_unmet")
+    assert record.content_ids == forced
+
+
+def test_generate_course_survives_barrierfree_api_outage(monkeypatch, caplog, backend_payload) -> None:
+    def broken_fetch(_content_id):
+        raise RuntimeError("barrier-free API request failed: URLError")
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", broken_fetch)
+    pool, _ = mixed_pool(30)
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", AccessibleCourseRuntime(pool))
+    caplog.set_level(logging.WARNING)
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json={**backend_payload, "hasDisabled": True, "hasChild": True})
+
+    assert response.status_code == 200
+    assert len(response.json()["content_id_sequence"]) == 12
+    events = {item.event for item in caplog.records if hasattr(item, "event")}
+    assert {"course_accessibility_filter_failure", "course_accessibility_shortage"} <= events
+
+
+@pytest.mark.parametrize("runtime_factory", [lambda: None, lambda: FailingAccessibleCourseRuntime([])])
+def test_generate_course_fallback_puts_accessible_static_pois_first(
+    monkeypatch, backend_payload, runtime_factory
+) -> None:
+    seoul_ids = AREA_FALLBACK_IDS["11000"]
+    accessible = [seoul_ids[9], seoul_ids[5]]
+    install_fake_barrierfree(monkeypatch, {content_id: STROLLER for content_id in accessible})
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", runtime_factory())
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json={**backend_payload, "hasChild": True})
+
+    assert response.status_code == 200
+    content_ids = response.json()["content_id_sequence"]
+    assert len(content_ids) == 12
+    assert content_ids[:4] == [*backend_payload["contentIdList"], seoul_ids[5], seoul_ids[9]]
+
+
+def test_invalid_course_input_fallback_applies_accessibility_flags(monkeypatch, backend_payload) -> None:
+    seoul_ids = AREA_FALLBACK_IDS["11000"]
+    install_fake_barrierfree(monkeypatch, {seoul_ids[7]: WHEELCHAIR})
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", AccessibleCourseRuntime([]))
+    client = TestClient(tiny_gru_app.app)
+    invalid_payload = {**backend_payload, "hasElderly": 1}
+    invalid_payload.pop("gender")
+
+    response = client.post("/generate-course", json=invalid_payload)
+
+    assert response.status_code == 200
+    assert response.json()["content_id_sequence"][2] == seoul_ids[7]
+
+
+@pytest.mark.parametrize("runtime_factory", [lambda: None, lambda: AccessibleCourseRuntime(AREA_FALLBACK_IDS["11000"])])
+def test_generate_course_without_flags_makes_no_accessibility_call(
+    monkeypatch, backend_payload, runtime_factory
+) -> None:
+    def fail_if_called(_content_id):
+        raise AssertionError("accessibility API should not be called")
+
+    monkeypatch.setattr(accessibility, "fetch_barrierfree_detail_items", fail_if_called)
+    runtime = runtime_factory()
+    monkeypatch.setattr(runtime_state, "SHARED_RUNTIME", runtime)
+    client = TestClient(tiny_gru_app.app)
+
+    response = client.post("/generate-course", json=backend_payload)
+
+    assert response.status_code == 200
+    content_ids = response.json()["content_id_sequence"]
+    if runtime is None:
+        expected, _ = travel_service.build_fallback_course_payload("11000", 2, backend_payload["contentIdList"])
+        assert content_ids == expected
+    else:
+        assert runtime.allowed_calls == [None]

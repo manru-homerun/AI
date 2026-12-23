@@ -293,9 +293,16 @@ def build_area_limited_course_ids(
     area_code: str,
     desired_poi_count: int,
     forced_content_ids: list[str] | None = None,
+    allowed_content_ids: list[str] | None = None,
 ) -> list[str]:
     content_ids = unique_preserve_order(forced_content_ids or [])
     area_content_ids = fallback_content_ids_for_area(area_code)
+    if allowed_content_ids is not None:
+        allowed = set(allowed_content_ids)
+        area_content_ids = [
+            *[content_id for content_id in area_content_ids if content_id in allowed],
+            *[content_id for content_id in area_content_ids if content_id not in allowed],
+        ]
     seen = set(content_ids)
     while len(content_ids) < desired_poi_count:
         before_count = len(content_ids)
@@ -318,10 +325,11 @@ def build_fallback_course_payload(
     area_code: str,
     trip_days: int,
     forced_content_ids: list[str] | None = None,
+    allowed_content_ids: list[str] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     desired_poi_count = max(int(trip_days), 1) * COURSE_POIS_PER_DAY
     forced_content_ids = validate_forced_content_ids_fit(forced_content_ids or [], desired_poi_count)
-    content_ids = build_area_limited_course_ids(area_code, desired_poi_count, forced_content_ids)
+    content_ids = build_area_limited_course_ids(area_code, desired_poi_count, forced_content_ids, allowed_content_ids)
     steps = [
         {
             "rank": index + 1,

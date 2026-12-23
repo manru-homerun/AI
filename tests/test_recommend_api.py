@@ -447,7 +447,7 @@ def test_suggest_travel_spots_filters_candidate_pool_by_disabled_accessibility(
     assert response.status_code == 200
     recommended_ids = [item["content_id"] for item in response.json()["recommendations"]]
     assert recommended_ids == [seoul_ids[2], seoul_ids[4]]
-    assert called_ids == seoul_ids[2:] + seoul_ids[:2]
+    assert sorted(called_ids) == sorted(seoul_ids[2:] + seoul_ids[:2])
 
 
 def test_suggest_travel_spots_returns_empty_when_no_accessibility_candidates(
