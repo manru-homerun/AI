@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -16,7 +17,12 @@ from urllib.request import urlopen
 from src.core.alerting import notify_discord
 from src.core.logging import get_logger
 from src.core.metrics import record_accessibility_api_call
-from src.fallback.travel import build_openapi_url, data_openapi_key, parse_openapi_items
+from src.fallback.travel import (
+    FALLBACK_CONTENT_IDS_BY_AREA,
+    build_openapi_url,
+    data_openapi_key,
+    parse_openapi_items,
+)
 from src.schemas.travel import RecommendItem
 
 
@@ -38,6 +44,9 @@ ACCESSIBILITY_DAILY_CALL_BUDGET = int(os.environ.get("ACCESSIBILITY_DAILY_CALL_B
 KST = timezone(timedelta(hours=9))
 QUOTA_EXCEEDED_MARKER = "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS"
 QUOTA_EXCEEDED_RESULT_CODE = "22"
+# Startup warm-up: lookups allowed per KST day (part of the daily budget), and how often it saves.
+ACCESSIBILITY_WARMUP_DAILY_BUDGET = 300
+ACCESSIBILITY_WARMUP_SAVE_EVERY = 25
 
 # content_id -> (features, fetched_at as wall-clock time, so it stays valid across restarts)
 _features_cache: dict[str, tuple[frozenset[str], float]] = {}
@@ -46,7 +55,10 @@ _cache_save_lock = threading.Lock()
 _cache_path: Path | None = None
 _cache_dirty = False
 _daily_calls = {"date": "", "count": 0}
+_warmup_calls = {"date": "", "count": 0}
 _alerted: set[tuple[str, str]] = set()
+_warmup_stop = threading.Event()
+_warmup_thread: threading.Thread | None = None
 
 
 class AccessibilityBudgetExhausted(RuntimeError):
@@ -190,6 +202,7 @@ def clear_accessibility_cache() -> None:
         _cache_path = None
         _cache_dirty = False
         _daily_calls.update(date="", count=0)
+        _warmup_calls.update(date="", count=0)
         _alerted.clear()
 
 
@@ -197,18 +210,22 @@ def kst_today() -> str:
     return datetime.now(KST).date().isoformat()
 
 
-def _reserve_api_call() -> bool:
-    """Count one API call for today; False when today's budget is used up."""
+def _reserve(counter: dict[str, Any], budget: int) -> bool:
+    """Count one call for today in counter; False when today's budget is used up."""
     global _cache_dirty
     today = kst_today()
     with _features_cache_lock:
-        if _daily_calls["date"] != today:
-            _daily_calls.update(date=today, count=0)
-        if _daily_calls["count"] >= ACCESSIBILITY_DAILY_CALL_BUDGET:
+        if counter["date"] != today:
+            counter.update(date=today, count=0)
+        if counter["count"] >= budget:
             return False
-        _daily_calls["count"] += 1
+        counter["count"] += 1
         _cache_dirty = True
         return True
+
+
+def _reserve_api_call() -> bool:
+    return _reserve(_daily_calls, ACCESSIBILITY_DAILY_CALL_BUDGET)
 
 
 def _mark_budget_used_up() -> None:
@@ -247,10 +264,11 @@ def _entries_from_file(path: Path) -> dict[str, tuple[frozenset[str], float]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or payload.get("version") != ACCESSIBILITY_CACHE_FILE_VERSION:
         raise ValueError("unknown accessibility cache file version")
-    calls = payload.get("calls")
-    if isinstance(calls, dict) and isinstance(calls.get("date"), str) and isinstance(calls.get("count"), int):
-        with _features_cache_lock:
-            _daily_calls.update(date=calls["date"], count=calls["count"])
+    for key, counter in (("calls", _daily_calls), ("warmup_calls", _warmup_calls)):
+        calls = payload.get(key)
+        if isinstance(calls, dict) and isinstance(calls.get("date"), str) and isinstance(calls.get("count"), int):
+            with _features_cache_lock:
+                counter.update(date=calls["date"], count=calls["count"])
     entries: dict[str, tuple[frozenset[str], float]] = {}
     for content_id, entry in dict(payload.get("entries") or {}).items():
         try:
@@ -299,6 +317,7 @@ def save_accessibility_cache() -> None:
                     for content_id, (features, fetched_at) in _features_cache.items()
                 },
                 "calls": dict(_daily_calls),
+                "warmup_calls": dict(_warmup_calls),
             }
             _cache_dirty = False
         temp_path = path.with_name(path.name + ".tmp")
@@ -320,11 +339,15 @@ def save_accessibility_cache_if_changed() -> None:
         save_accessibility_cache()
 
 
+def _is_fresh(cached: tuple[frozenset[str], float] | None) -> bool:
+    return cached is not None and time.time() - cached[1] < ACCESSIBILITY_CACHE_TTL_SECONDS
+
+
 def content_accessibility_features(content_id: str) -> set[str]:
     global _cache_dirty
     with _features_cache_lock:
         cached = _features_cache.get(content_id)
-    if cached is not None and time.time() - cached[1] < ACCESSIBILITY_CACHE_TTL_SECONDS:
+    if _is_fresh(cached):
         return set(cached[0])
     # An expired entry is still a better answer than none when the API cannot be used.
     if not _reserve_api_call():
@@ -468,3 +491,104 @@ def filter_recommendations_by_accessibility(
         )
     )
     return [item for item in recommendations if item.content_id in accessible_ids]
+
+
+def warmup_content_ids(runtime: Any) -> list[str]:
+    """Model candidates of every area, round-robin in popularity order, then the static fallback lists."""
+    per_area = [runtime.candidate_content_ids_for_area(area_code) for area_code in FALLBACK_CONTENT_IDS_BY_AREA]
+    ordered = [content_id for group in zip_longest(*per_area) for content_id in group if content_id is not None]
+    ordered.extend(content_id for content_ids in FALLBACK_CONTENT_IDS_BY_AREA.values() for content_id in content_ids)
+    return list(dict.fromkeys(ordered))
+
+
+def warm_up_accessibility_cache(content_ids: Iterable[str]) -> dict[str, Any]:
+    """Look up missing or expired IDs one at a time, within the warm-up and daily budgets."""
+    checked = cached = failed = consecutive_failures = 0
+    stop_reason = "done"
+    for content_id in content_ids:
+        if _warmup_stop.is_set():
+            stop_reason = "shutdown"
+            break
+        with _features_cache_lock:
+            entry = _features_cache.get(content_id)
+        if _is_fresh(entry):
+            continue
+        if daily_call_count() >= ACCESSIBILITY_DAILY_CALL_BUDGET:
+            stop_reason = "daily_budget"
+            break
+        if not _reserve(_warmup_calls, ACCESSIBILITY_WARMUP_DAILY_BUDGET):
+            stop_reason = "warmup_budget"
+            break
+        checked += 1
+        try:
+            content_accessibility_features(content_id)
+        except (AccessibilityBudgetExhausted, AccessibilityQuotaExceeded):
+            failed += 1
+            stop_reason = "daily_budget"
+            break
+        except Exception:
+            failed += 1
+            consecutive_failures += 1
+            if consecutive_failures >= ACCESSIBILITY_MAX_CONSECUTIVE_FAILURES:
+                stop_reason = "consecutive_failures"
+                break
+            continue
+        consecutive_failures = 0
+        cached += 1
+        if cached % ACCESSIBILITY_WARMUP_SAVE_EVERY == 0:
+            save_accessibility_cache()
+    save_accessibility_cache_if_changed()
+    summary = {
+        "checked": checked,
+        "cached": cached,
+        "failed": failed,
+        "stop_reason": stop_reason,
+        "daily_call_count": daily_call_count(),
+    }
+    logger.info(
+        "accessibility cache warm-up finished",
+        extra={"event": "accessibility_warmup_finished", **summary},
+    )
+    return summary
+
+
+def _run_warmup(runtime: Any) -> None:
+    try:
+        warm_up_accessibility_cache(warmup_content_ids(runtime))
+    except Exception as exc:
+        logger.exception(
+            "accessibility cache warm-up failed",
+            extra={"event": "accessibility_warmup_failure", "error_type": type(exc).__name__},
+        )
+
+
+def _api_key_configured() -> bool:
+    try:
+        return bool(data_openapi_key())
+    except Exception:
+        return False
+
+
+def start_accessibility_cache(path: Path | None, runtime: Any) -> None:
+    """Load the cache file and warm it up in a background thread; does nothing without a path."""
+    global _warmup_thread
+    if path is None:
+        return
+    configure_accessibility_cache(path)
+    if runtime is None or not _api_key_configured():
+        logger.info(
+            "accessibility cache warm-up skipped",
+            extra={"event": "accessibility_warmup_skipped", "runtime_loaded": runtime is not None},
+        )
+        return
+    _warmup_stop.clear()
+    _warmup_thread = threading.Thread(target=_run_warmup, args=(runtime,), name="accessibility-warmup", daemon=True)
+    _warmup_thread.start()
+
+
+def stop_accessibility_cache(timeout: float = 2.0) -> None:
+    """Stop the warm-up and save what was looked up."""
+    _warmup_stop.set()
+    if _warmup_thread is not None:
+        _warmup_thread.join(timeout)
+    save_accessibility_cache_if_changed()

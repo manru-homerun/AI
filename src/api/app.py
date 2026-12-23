@@ -13,9 +13,11 @@ from fastapi.responses import JSONResponse, Response
 
 from src.api.routes.travel import router as travel_router
 from src.core.alerting import begin_alert_context, notify_discord, reset_alert_context
+from src.core.config import SETTINGS
 from src.core.logging import REQUEST_ID_HEADER, configure_logging, get_logger, reset_request_id, set_request_id
 from src.core.metrics import CONTENT_TYPE_LATEST, METRICS_ENDPOINT, metrics_content, record_http_request
 from src.inference import runtime as runtime_state
+from src.services import accessibility
 from src.services.travel_service import (
     invalid_course_input_fallback_response,
     invalid_recommend_input_fallback_response,
@@ -29,7 +31,9 @@ HEALTH_ENDPOINTS = {"/live", "/ready", "/health"}
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     runtime_state.initialize_runtimes()
+    accessibility.start_accessibility_cache(SETTINGS.accessibility_cache_path, runtime_state.SHARED_RUNTIME)
     yield
+    accessibility.stop_accessibility_cache()
 
 
 async def request_context_middleware(request: Request, call_next):

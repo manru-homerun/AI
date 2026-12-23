@@ -21,6 +21,8 @@ class Settings:
     course_decoder_artifact_dir: Path = DEFAULT_COURSE_DECODER_ARTIFACT_DIR
     backend_recommendation_top_k: int = BACKEND_RECOMMENDATION_TOP_K
     backend_recommendation_candidate_k: int = BACKEND_RECOMMENDATION_CANDIDATE_K
+    # Barrier-free lookups are kept in this file across restarts; unset keeps them in memory only.
+    accessibility_cache_path: Path | None = None
 
 
 def load_settings() -> Settings:
@@ -34,6 +36,9 @@ def load_settings() -> Settings:
         course_decoder_artifact_dir=Path(
             os.environ.get("COURSE_DECODER_ARTIFACT_DIR", DEFAULT_COURSE_DECODER_ARTIFACT_DIR)
         ).resolve(),
+        accessibility_cache_path=(
+            Path(os.environ["ACCESSIBILITY_CACHE_PATH"]).resolve() if os.environ.get("ACCESSIBILITY_CACHE_PATH") else None
+        ),
     )
 
 
